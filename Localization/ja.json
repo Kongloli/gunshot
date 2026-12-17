@@ -145,5 +145,10 @@
   "Persists across app restarts until turned off": "オフにするまでアプリ再起動後も維持されます",
   "Choose date…": "日付を選択…",
   "Save": "保存",
-  "From now on": "今この時点から"
+  "From now on": "今この時点から",
+  "Clear failed uploads": "失敗した履歴を消去",
+  "No failed uploads": "失敗した項目はありません",
+  "%lu failed items in queue": "失敗した項目が %lu 件あります",
+  "Remove %lu failed records and free their staged local files?": "失敗した %lu 件の履歴を削除し、一時ファイルを解放しますか？",
+  "Remove record": "この履歴を削除"
 }

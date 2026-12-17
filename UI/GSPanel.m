@@ -278,6 +278,9 @@
                 ![self.routingSnapshot[@"probeCloudMatched"] isEqual:routing[@"probeCloudMatched"]] ||
                 ![self.routingSnapshot[@"probeMissingQueued"]
                     isEqual:routing[@"probeMissingQueued"]] ||
+                ![self.routingSnapshot[@"recentDirectUpload"]
+                    isEqual:routing[@"recentDirectUpload"]] ||
+                ![self.routingSnapshot[@"autoRelayQueued"] isEqual:routing[@"autoRelayQueued"]] ||
                 ![self.routingSnapshot[@"skippedBeforeCutoff"]
                     isEqual:routing[@"skippedBeforeCutoff"]];
             self.routingSnapshot = routing;
@@ -367,7 +370,7 @@
                                      @"photos before the cutoff date are not auto-uploaded; manual "
                                      @"backup actions always upload through GoToHP.")]
         }];
-    [groups addObject:@{@"title" : GSL(@"Queue management"), @"rows" : @[ @8, @9 ]}];
+    [groups addObject:@{@"title" : GSL(@"Queue management"), @"rows" : @[ @8, @9, @22 ]}];
     if (GSIsGooglePhotos())
         [groups addObject:@{
             @"title" : GSL(@"Diagnostics"),
@@ -554,7 +557,8 @@
             GSL(@"Stop preparing"),
             @"",
             GSL(@"Check cloud before uploading"),
-            GSL(@"Only back up photos taken after")
+            GSL(@"Only back up photos taken after"),
+            GSL(@"Clear failed uploads")
         ];
         NSArray *icons = @[
             @"photo",
@@ -578,7 +582,8 @@
             @"stop.circle",
             @"rectangle.bottomhalf.inset.filled",
             @"icloud.and.arrow.down",
-            @"calendar"
+            @"calendar",
+            @"trash"
         ];
         cell.textLabel.text = titles[control];
         cell.imageView.image = [UIImage systemImageNamed:icons[control]];
@@ -645,16 +650,30 @@
         if (control == 20) {
             NSDictionary *snap = GSBackupRequestsSnapshot();
             NSUInteger matched = [snap[@"probeCloudMatched"] unsignedIntegerValue];
-            NSUInteger missing = [snap[@"probeMissingQueued"] unsignedIntegerValue];
+            NSUInteger queued = [snap[@"probeMissingQueued"] unsignedIntegerValue] +
+                                [snap[@"recentDirectUpload"] unsignedIntegerValue];
             if (!GSNativeRoutingAvailable()) {
                 cell.detailTextLabel.text = GSL(@"Unavailable in this version");
-            } else if (matched > 0 || missing > 0) {
+            } else if (matched > 0 || queued > 0) {
                 cell.detailTextLabel.text = [NSString
                     stringWithFormat:GSL(@"Skipped %lu · Queued %lu"), (unsigned long)matched,
-                                     (unsigned long)missing];
+                                     (unsigned long)queued];
             } else {
                 cell.detailTextLabel.text =
                     GSL(@"Check cloud fingerprint first · Upload missing items only");
+            }
+        }
+        if (control == 22) {
+            NSUInteger failedCount = [self failedJobCount];
+            cell.textLabel.textColor =
+                failedCount > 0 ? UIColor.systemRedColor : UIColor.secondaryLabelColor;
+            if (failedCount == 0) {
+                cell.accessoryType = UITableViewCellAccessoryNone;
+                cell.selectionStyle = UITableViewCellSelectionStyleNone;
+                cell.detailTextLabel.text = GSL(@"No failed uploads");
+            } else {
+                cell.detailTextLabel.text = [NSString
+                    stringWithFormat:GSL(@"%lu failed items in queue"), (unsigned long)failedCount];
             }
         }
         if (control == 21) {
@@ -1105,6 +1124,38 @@
                                             handler:nil]];
     [self sheet:sheet];
 }
+- (NSUInteger)failedJobCount {
+    NSUInteger count = 0;
+    for (NSDictionary *job in self.jobs) {
+        if ([job[@"state"] isEqual:@"failed"]) {
+            count++;
+        }
+    }
+    return count;
+}
+- (void)confirmClearFailedUploads {
+    NSUInteger failedCount = [self failedJobCount];
+    if (!failedCount) {
+        return;
+    }
+    UIAlertController *alert = [UIAlertController
+        alertControllerWithTitle:GSL(@"Clear failed uploads")
+                         message:[NSString
+                                     stringWithFormat:GSL(@"Remove %lu failed records and free "
+                                                          @"their staged local files?"),
+                                                      (unsigned long)failedCount]
+                  preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:GSL(@"Cancel")
+                                              style:UIAlertActionStyleCancel
+                                            handler:nil]];
+    [alert addAction:[UIAlertAction
+                         actionWithTitle:GSL(@"Clear failed uploads")
+                                   style:UIAlertActionStyleDestructive
+                                 handler:^(UIAlertAction *action) {
+                                     [self request:@{@"op" : @"clear_failed"}];
+                                 }]];
+    [self sheet:alert];
+}
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)path {
     [tableView deselectRowAtIndexPath:path animated:YES];
     if (self.settingsMode && path.section == self.queueSection + 1) {
@@ -1126,6 +1177,10 @@
     if (self.busy)
         return;
     if (control >= 0) {
+        if (control == 22) {
+            [self confirmClearFailedUploads];
+            return;
+        }
         if (control == 21) {
             [self chooseRoutingCutoff];
             return;
@@ -1166,7 +1221,6 @@
         else {
             if (control == 9) {
                 GSClearUploadedUnmatched();
-                GSClearNeedsGoUpload();
             }
             [self request:@{@"op" : control == 8 ? @"retry_failed" : @"clear_completed"}];
         }
@@ -1184,7 +1238,15 @@
                                      handler:^(UIAlertAction *action) {
                                          [self request:@{@"op" : @"retry", @"id" : j[@"id"]}];
                                      }]];
-        if (![state isEqual:@"completed"] && ![state isEqual:@"cancelled"])
+        if ([state isEqual:@"failed"] || [state isEqual:@"completed"] ||
+            [state isEqual:@"cancelled"])
+            [a addAction:[UIAlertAction
+                             actionWithTitle:GSL(@"Remove record")
+                                       style:UIAlertActionStyleDestructive
+                                     handler:^(UIAlertAction *action) {
+                                         [self request:@{@"op" : @"remove", @"id" : j[@"id"]}];
+                                     }]];
+        else
             [a addAction:[UIAlertAction
                              actionWithTitle:GSL(@"Cancel upload")
                                        style:UIAlertActionStyleDestructive

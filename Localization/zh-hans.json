@@ -145,5 +145,10 @@
   "Persists across app restarts until turned off": "重启 App 后保持开启，直至手动关闭",
   "Choose date…": "选择日期…",
   "Save": "保存",
-  "From now on": "从现在开始"
+  "From now on": "从现在开始",
+  "Clear failed uploads": "清除失败记录",
+  "No failed uploads": "暂无失败记录",
+  "%lu failed items in queue": "当前共有 %lu 项失败记录",
+  "Remove %lu failed records and free their staged local files?": "清除全部 %lu 项失败记录并释放本地暂存文件？",
+  "Remove record": "移除此记录"
 }

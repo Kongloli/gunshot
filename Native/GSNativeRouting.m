@@ -10,12 +10,14 @@
 
 // Explicit backup UI actions shared by the audited host profiles.
 static BOOL GSInstalled;
+static BOOL GSAutoRelayEnabled;
 static NSString *const GSEnabledKey = @"dev.tqmane.gunshot.routeManualBackup";
 static NSString *const GSAccountKey = @"dev.tqmane.gunshot.routeAccount";
 static NSString *const GSProbeFirstKey = @"dev.tqmane.gunshot.routeProbeFirst";
 static NSString *const GSProbeFirstInitKey = @"dev.tqmane.gunshot.routeProbeFirstInitialized";
 static NSString *const GSCutoffKey = @"dev.tqmane.gunshot.routeCutoff";
 static NSString *const GSUploadedKey = @"dev.tqmane.gunshot.uploadedUnmatched";
+static NSString *const GSNeedsGoKey = @"dev.tqmane.gunshot.needsGoUpload";
 static const NSUInteger GSTrackedAssetLimit = 5000;
 static const NSUInteger GSManualAssetLimit = 1000;
 
@@ -25,6 +27,7 @@ static dispatch_queue_t GSImportQueue;
 static NSObject *GSImportLock;
 static NSMutableDictionary *GSImportStatus;
 static NSMutableOrderedSet<NSString *> *GSNeedsGoUpload;
+static BOOL GSNeedsGoLoaded;
 static NSMutableOrderedSet<NSString *> *GSManualBackupIDs;
 
 static void GSInitializeImport(void) {
@@ -37,6 +40,27 @@ static void GSInitializeImport(void) {
         GSNeedsGoUpload = [NSMutableOrderedSet orderedSet];
         GSManualBackupIDs = [NSMutableOrderedSet orderedSet];
     });
+}
+static void GSEnsureNeedsGoLoadedLocked(void) {
+    if (GSNeedsGoLoaded) {
+        return;
+    }
+    GSNeedsGoLoaded = YES;
+    NSArray *saved = [NSUserDefaults.standardUserDefaults stringArrayForKey:GSNeedsGoKey];
+    if ([saved isKindOfClass:NSArray.class]) {
+        for (id item in saved) {
+            if ([item isKindOfClass:NSString.class] && [(NSString *)item length]) {
+                [GSNeedsGoUpload addObject:item];
+            }
+        }
+    }
+}
+static void GSSaveNeedsGoLocked(void) {
+    if (GSNeedsGoUpload.count) {
+        [NSUserDefaults.standardUserDefaults setObject:GSNeedsGoUpload.array forKey:GSNeedsGoKey];
+    } else {
+        [NSUserDefaults.standardUserDefaults removeObjectForKey:GSNeedsGoKey];
+    }
 }
 static void GSImportResult(NSString *error, NSUInteger queued) {
     GSInitializeImport();
@@ -81,6 +105,7 @@ void GSSetNativeRouting(BOOL enabled, NSString *account) {
     }
 }
 void GSEnsureNativeRoutingDefaults(void) {
+    GSAutoRelayEnabled = YES;
     NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
     if (![defaults boolForKey:GSProbeFirstInitKey]) {
         [defaults setBool:YES forKey:GSProbeFirstInitKey];
@@ -94,7 +119,15 @@ void GSSetNativeRoutingProbeFirst(BOOL enabled) {
     NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
     [defaults setBool:YES forKey:GSProbeFirstInitKey];
     [defaults setBool:enabled forKey:GSProbeFirstKey];
-    GSClearNeedsGoUpload();
+    if (!enabled) {
+        GSClearNeedsGoUpload();
+    }
+}
+BOOL GSNativeRoutingAutoRelayEnabled(void) {
+    return GSAutoRelayEnabled;
+}
+void GSSetNativeRoutingAutoRelay(BOOL enabled) {
+    GSAutoRelayEnabled = enabled;
 }
 NSDate *GSNativeRoutingCutoff(void) {
     id value = [NSUserDefaults.standardUserDefaults objectForKey:GSCutoffKey];
@@ -156,16 +189,28 @@ NSUInteger GSNativeRoutingUploadedUnmatchedCount(void) {
         return [NSUserDefaults.standardUserDefaults stringArrayForKey:GSUploadedKey].count;
     }
 }
+BOOL GSNativeRoutingNeedsGoUpload(NSString *localID) {
+    if (!localID.length) {
+        return NO;
+    }
+    GSInitializeImport();
+    @synchronized(GSImportLock) {
+        GSEnsureNeedsGoLoadedLocked();
+        return [GSNeedsGoUpload containsObject:localID];
+    }
+}
 BOOL GSConsumeNeedsGoUpload(NSString *localID) {
     if (!localID.length) {
         return NO;
     }
     GSInitializeImport();
     @synchronized(GSImportLock) {
+        GSEnsureNeedsGoLoadedLocked();
         if (![GSNeedsGoUpload containsObject:localID]) {
             return NO;
         }
         [GSNeedsGoUpload removeObject:localID];
+        GSSaveNeedsGoLocked();
         return YES;
     }
 }
@@ -175,6 +220,7 @@ void GSMarkNeedsGoUpload(NSString *localID) {
     }
     GSInitializeImport();
     @synchronized(GSImportLock) {
+        GSEnsureNeedsGoLoadedLocked();
         if ([GSNeedsGoUpload containsObject:localID]) {
             [GSNeedsGoUpload removeObject:localID];
         }
@@ -182,17 +228,21 @@ void GSMarkNeedsGoUpload(NSString *localID) {
         while (GSNeedsGoUpload.count > GSTrackedAssetLimit) {
             [GSNeedsGoUpload removeObjectAtIndex:0];
         }
+        GSSaveNeedsGoLocked();
     }
 }
 void GSClearNeedsGoUpload(void) {
     GSInitializeImport();
     @synchronized(GSImportLock) {
+        GSNeedsGoLoaded = YES;
         [GSNeedsGoUpload removeAllObjects];
+        GSSaveNeedsGoLocked();
     }
 }
 NSUInteger GSNeedsGoUploadCount(void) {
     GSInitializeImport();
     @synchronized(GSImportLock) {
+        GSEnsureNeedsGoLoadedLocked();
         return GSNeedsGoUpload.count;
     }
 }

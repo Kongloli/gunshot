@@ -18,8 +18,8 @@ typedef NS_ENUM(NSInteger, GSBackupPhase) {
     GSBackupPhaseSkipCutoff
 };
 
-// Audited manual/automatic backup: optional guarded native cloud probe first,
-// Go commit when missing, then native lookup confirmation. Never allow native payload upload.
+// Audited manual/automatic backup: recent assets upload directly, older assets run a guarded
+// native cloud probe first and auto-relay confirmed misses to GoToHP. Never allow native payloads.
 @interface GSBackupTransfer : NSObject
 @property (atomic) BOOL cancelled;
 @property (atomic) BOOL cancelGo;
@@ -35,6 +35,7 @@ typedef NS_ENUM(NSInteger, GSBackupPhase) {
 @property (nonatomic, copy) NSString *identityIdentifier;
 @property (nonatomic, copy) NSString *localID;
 @property (nonatomic, copy) NSString *mediaKind;
+@property (nonatomic, strong) PHAsset *asset;
 @end
 @implementation GSBackupTransfer
 @end
@@ -46,8 +47,16 @@ static NSMutableDictionary *GSCounts;
 static NSMutableArray *GSTrace;
 static uint64_t GSBlockedEpoch;
 static const NSUInteger GSTraceLimit = 200;
+static const NSUInteger GSAutoAssetCacheLimit = 256;
+static const NSUInteger GSAutoCompletedLimit = 5000;
+static const NSTimeInterval GSRecentDirectWindow = 30.0 * 60.0;
 // Each overlapping request owns one registration, even for the same asset.
 static NSCountedSet *GSReconciling;
+static dispatch_queue_t GSProbeAutoQueue;
+static NSMutableSet<NSString *> *GSAutoInFlight;
+static NSMutableOrderedSet<NSString *> *GSAutoCompletedIDs;
+static NSMutableDictionary<NSString *, PHAsset *> *GSAutoAssetCache;
+static NSMutableOrderedSet<NSString *> *GSAutoAssetOrder;
 
 static void GSCount(NSString *key) {
     @synchronized(GSLock) {
@@ -74,6 +83,14 @@ static NSString *GSAssetKind(PHAsset *asset) {
         return @"livePhoto";
     }
     return asset.mediaType == PHAssetMediaTypeVideo ? @"video" : @"image";
+}
+static BOOL GSAssetIsRecent(PHAsset *asset) {
+    NSDate *created = [asset isKindOfClass:PHAsset.class] ? asset.creationDate : nil;
+    if (!created) {
+        return NO;
+    }
+    NSTimeInterval age = [NSDate.date timeIntervalSinceDate:created];
+    return age >= -300.0 && age <= GSRecentDirectWindow;
 }
 static void GSAppendTrace(NSString *localID, NSString *kind, NSString *event, NSString *detail) {
     if (!GSLock) {
@@ -139,6 +156,7 @@ NSDictionary *GSBackupRequestsSnapshot(void) {
         d[@"cutoffActive"] = GSNativeRoutingCutoff() != nil ? @YES : @NO;
         d[@"uploadedUnmatchedCount"] = @(GSNativeRoutingUploadedUnmatchedCount());
         d[@"needsGoUploadCount"] = @(GSNeedsGoUploadCount());
+        d[@"autoRelayInFlightCount"] = @(GSAutoInFlight.count);
         d[@"recentTrace"] = [GSTrace copy];
         return d;
     }
@@ -196,6 +214,196 @@ static BOOL GSStillAuthorized(GSBackupTransfer *transfer) {
            [GSNativeRoutingAccount() isEqual:transfer.account] &&
            GSNativeIdentityMatches(transfer.identityIdentifier);
 }
+static BOOL GSAutoRelayAuthorized(NSString *destination, NSString *identity) {
+    __block BOOL authorized = NO;
+    dispatch_sync(dispatch_get_main_queue(), ^{
+        authorized = GSNativeRoutingEnabled() && [GSNativeRoutingAccount() isEqual:destination] &&
+                     GSNativeIdentityMatches(identity);
+    });
+    return authorized;
+}
+static void GSCacheAutoAssetLocked(NSString *localID, PHAsset *asset) {
+    if (!localID.length || ![asset isKindOfClass:PHAsset.class]) {
+        return;
+    }
+    if ([GSAutoAssetOrder containsObject:localID]) {
+        [GSAutoAssetOrder removeObject:localID];
+    }
+    [GSAutoAssetOrder addObject:localID];
+    GSAutoAssetCache[localID] = asset;
+    while (GSAutoAssetOrder.count > GSAutoAssetCacheLimit) {
+        NSString *oldest = GSAutoAssetOrder.firstObject;
+        [GSAutoAssetOrder removeObjectAtIndex:0];
+        [GSAutoAssetCache removeObjectForKey:oldest];
+    }
+}
+static PHAsset *GSTakeAutoAsset(NSString *localID) {
+    if (!localID.length) {
+        return nil;
+    }
+    PHAsset *cached = nil;
+    @synchronized(GSLock) {
+        cached = GSAutoAssetCache[localID];
+        [GSAutoAssetCache removeObjectForKey:localID];
+        [GSAutoAssetOrder removeObject:localID];
+    }
+    if (cached) {
+        return cached;
+    }
+    if (![PHAsset respondsToSelector:@selector(fetchAssetsWithLocalIdentifiers:options:)]) {
+        return nil;
+    }
+    __block PHAsset *fetched = nil;
+    PHFetchResult *res = [PHAsset fetchAssetsWithLocalIdentifiers:@[ localID ] options:nil];
+    [res enumerateObjectsUsingBlock:^(PHAsset *obj, NSUInteger idx, BOOL *stop) {
+        if ([obj isKindOfClass:PHAsset.class]) {
+            fetched = obj;
+            *stop = YES;
+        }
+    }];
+    return fetched;
+}
+static void GSScheduleAutoRelay(NSString *localID, NSString *kind, PHAsset *asset) {
+    if (!GSNativeRoutingAutoRelayEnabled() || !localID.length || !GSProbeAutoQueue) {
+        return;
+    }
+    @synchronized(GSLock) {
+        GSCacheAutoAssetLocked(localID, asset);
+    }
+    // Wait 5s so an immediate native retry (e.g. manual backup's 3s retry) can consume
+    // needsGoUpload directly; if Google Photos abandoned the item, relay it automatically.
+    dispatch_after(
+        dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            if (!GSNativeRoutingEnabled() || !GSNativeRoutingProbeFirstEnabled()) {
+                return;
+            }
+            if (!GSNativeRoutingNeedsGoUpload(localID)) {
+                return;
+            }
+            NSDictionary *account = GSNativeAccountSummary();
+            NSString *destination = [GSNativeRoutingAccount() copy];
+            NSString *identity = [account[@"identifier"] copy];
+            if (!destination.length || ![destination isEqual:account[@"email"]] ||
+                !identity.length) {
+                return;
+            }
+            BOOL shouldStart = NO;
+            @synchronized(GSLock) {
+                if (![GSAutoInFlight containsObject:localID]) {
+                    [GSAutoInFlight addObject:localID];
+                    shouldStart = YES;
+                }
+            }
+            if (!shouldStart) {
+                return;
+            }
+            if (!GSConsumeNeedsGoUpload(localID)) {
+                @synchronized(GSLock) {
+                    [GSAutoInFlight removeObject:localID];
+                }
+                return;
+            }
+            dispatch_async(GSProbeAutoQueue, ^{
+                @autoreleasepool {
+                    NSError *error = nil;
+                    NSDictionary *accounts = GSRequest(@{@"op" : @"accounts"}, &error);
+                    NSDictionary *options = error ? nil : GSRequest(@{@"op" : @"options"}, &error);
+                    if (error || ![accounts[@"selected"] isEqual:destination] ||
+                        !GSCanPrepare(options) || !GSAutoRelayAuthorized(destination, identity)) {
+                        GSMarkNeedsGoUpload(localID);
+                        @synchronized(GSLock) {
+                            [GSAutoInFlight removeObject:localID];
+                        }
+                        return;
+                    }
+                    PHAsset *target = GSTakeAutoAsset(localID);
+                    if (!target || GSNativeRoutingSkipsAsset(target)) {
+                        @synchronized(GSLock) {
+                            [GSAutoInFlight removeObject:localID];
+                        }
+                        return;
+                    }
+                    NSURL *directory = [NSURL
+                        fileURLWithPath:[NSTemporaryDirectory()
+                                            stringByAppendingPathComponent:NSUUID.UUID.UUIDString]
+                            isDirectory:YES];
+                    NSArray *files = nil;
+                    NSError *exportError = nil;
+                    if ([NSFileManager.defaultManager createDirectoryAtURL:directory
+                                               withIntermediateDirectories:YES
+                                                                attributes:@{
+                                                                    NSFilePosixPermissions : @0700
+                                                                }
+                                                                     error:&error]) {
+                        files = GSExportAsset(target, directory, &exportError);
+                        if (!files && exportError) {
+                            GSCount(@"exportFailed");
+                            GSAppendTrace(localID, kind, @"auto_export_failed",
+                                          GSSafeNSErrorTag(exportError));
+                        }
+                    }
+                    NSString *job = (files && GSAutoRelayAuthorized(destination, identity))
+                                        ? GSImportFiles(files, destination,
+                                                        options[@"quality"] ?: @"original",
+                                                        target.creationDate, &error)
+                                        : nil;
+                    [NSFileManager.defaultManager removeItemAtURL:directory error:nil];
+                    if (!job) {
+                        @synchronized(GSLock) {
+                            [GSAutoInFlight removeObject:localID];
+                        }
+                        return;
+                    }
+                    GSCount(@"autoRelayQueued");
+                    GSAppendTrace(localID, kind, @"auto_relay_queued", nil);
+                    BOOL completed = NO;
+                    NSString *lastJobError = nil;
+                    NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:30 * 60];
+                    while (GSNativeRoutingEnabled() && deadline.timeIntervalSinceNow > 0) {
+                        @autoreleasepool {
+                            NSDictionary *state = GSRequest(@{@"op" : @"job", @"id" : job}, nil);
+                            if (!state) {
+                                break;
+                            }
+                            NSString *phase = state[@"state"];
+                            if ([state[@"error"] isKindOfClass:NSString.class]) {
+                                lastJobError = state[@"error"];
+                            }
+                            if ([phase isEqual:@"completed"]) {
+                                completed = [state[@"mediaKey"] length] > 0;
+                                break;
+                            }
+                            if ([phase isEqual:@"failed"] || [phase isEqual:@"cancelled"]) {
+                                break;
+                            }
+                            if (!GSCanPrepare(GSRequest(@{@"op" : @"options"}, nil))) {
+                                break;
+                            }
+                            [NSThread sleepForTimeInterval:1];
+                        }
+                    }
+                    @synchronized(GSLock) {
+                        [GSAutoInFlight removeObject:localID];
+                        if (completed) {
+                            if ([GSAutoCompletedIDs containsObject:localID]) {
+                                [GSAutoCompletedIDs removeObject:localID];
+                            }
+                            [GSAutoCompletedIDs addObject:localID];
+                            while (GSAutoCompletedIDs.count > GSAutoCompletedLimit) {
+                                [GSAutoCompletedIDs removeObjectAtIndex:0];
+                            }
+                        }
+                    }
+                    if (completed) {
+                        GSCount(@"autoRelayCompleted");
+                        GSAppendTrace(localID, kind, @"auto_relay_completed", nil);
+                    } else if (lastJobError.length) {
+                        GSAppendTrace(localID, kind, @"auto_relay_stopped", lastJobError);
+                    }
+                }
+            });
+        });
+}
 static void GSReportProgress(id request, GSBackupTransfer *transfer, NSDictionary *state) {
     NSNumber *uploaded = state[@"uploaded"], *total = state[@"total"];
     if (![uploaded isKindOfClass:NSNumber.class] || ![total isKindOfClass:NSNumber.class] ||
@@ -225,9 +433,10 @@ static void GSReportProgress(id request, GSBackupTransfer *transfer, NSDictionar
         }
     });
 }
-static void GSStartNativeLookupOnly(id request, SEL selector, IMP original, NSString *localID,
-                                    NSString *kind, GSBackupPhase phase) {
+static void GSStartNativeLookupOnly(id request, SEL selector, IMP original, PHAsset *asset,
+                                    NSString *localID, NSString *kind, GSBackupPhase phase) {
     GSBackupTransfer *lookup = [GSBackupTransfer new];
+    lookup.asset = asset;
     lookup.localID = localID;
     lookup.mediaKind = kind;
     lookup.phase = phase;
@@ -261,11 +470,19 @@ static void GSStart(id request, SEL selector, IMP original) {
     NSString *localID = asset.localIdentifier ?: @"";
     NSString *kind = GSAssetKind(asset);
     BOOL reconciling;
+    BOOL autoInFlight;
     @synchronized(GSLock) {
         reconciling = localID.length && [GSReconciling containsObject:localID];
+        autoInFlight = localID.length && [GSAutoInFlight containsObject:localID];
     }
     if (reconciling) {
         ((void (*)(id, SEL))original)(request, selector);
+        return;
+    }
+    if (autoInFlight) {
+        GSAppendTrace(localID, kind, @"skip_auto_inflight", nil);
+        GSStartNativeLookupOnly(request, selector, original, asset, localID, kind,
+                                GSBackupPhaseSkipCutoff);
         return;
     }
     BOOL manual = GSConsumeManualBackupAsset(localID);
@@ -280,23 +497,29 @@ static void GSStart(id request, SEL selector, IMP original) {
             (void)GSConsumeNeedsGoUpload(localID);
             GSCount(beforeCutoff ? @"skippedBeforeCutoff" : @"skippedAlreadyUploaded");
             GSAppendTrace(localID, kind, beforeCutoff ? @"skip_cutoff" : @"skip_unmatched", nil);
-            GSStartNativeLookupOnly(request, selector, original, localID, kind,
+            GSStartNativeLookupOnly(request, selector, original, asset, localID, kind,
                                     GSBackupPhaseSkipCutoff);
             return;
         }
         if (GSNativeRoutingProbeFirstEnabled()) {
-            if (!GSConsumeNeedsGoUpload(localID)) {
+            if (GSAssetIsRecent(asset)) {
+                (void)GSConsumeNeedsGoUpload(localID);
+                GSCount(@"recentDirectUpload");
+                GSAppendTrace(localID, kind, @"recent_direct_go", nil);
+            } else if (!GSConsumeNeedsGoUpload(localID)) {
                 GSCount(@"probeStarted");
-                GSStartNativeLookupOnly(request, selector, original, localID, kind,
+                GSStartNativeLookupOnly(request, selector, original, asset, localID, kind,
                                         GSBackupPhaseProbeCloud);
                 return;
+            } else {
+                GSAppendTrace(localID, kind, @"probe_handoff_go", nil);
             }
-            GSAppendTrace(localID, kind, @"probe_handoff_go", nil);
         } else {
             (void)GSConsumeNeedsGoUpload(localID);
         }
     }
     GSBackupTransfer *transfer = [GSBackupTransfer new];
+    transfer.asset = asset;
     transfer.localID = localID;
     transfer.mediaKind = kind;
     transfer.phase = GSBackupPhaseGoUpload;
@@ -451,9 +674,11 @@ static void GSFinish(id request, BOOL success, id errorObj, NSInteger errorCode)
     GSBackupTransfer *t = objc_getAssociatedObject(request, &GSTransferKey);
     BOOL markNeedsGo = NO;
     BOOL rememberUnmatched = NO;
+    BOOL scheduleRelay = NO;
     NSString *traceEvent = nil;
     NSString *localID = nil;
     NSString *kind = nil;
+    PHAsset *asset = nil;
     @synchronized(GSLock) {
         if (!t || t.finished) {
             return;
@@ -461,6 +686,8 @@ static void GSFinish(id request, BOOL success, id errorObj, NSInteger errorCode)
         t.finished = YES;
         localID = t.localID;
         kind = t.mediaKind;
+        asset = t.asset;
+        t.asset = nil;
         if (success) {
             t.progress = 1;
         }
@@ -477,10 +704,16 @@ static void GSFinish(id request, BOOL success, id errorObj, NSInteger errorCode)
                                GSErrorIsBlockedPayload(errorObj) ||
                                (GSBlockedEpoch != t.startBlockEpoch);
                 if (blocked) {
-                    GSCounts[@"probeMissingQueued"] =
-                        @([GSCounts[@"probeMissingQueued"] unsignedIntegerValue] + 1);
-                    markNeedsGo = YES;
-                    traceEvent = @"probe_missing_queued";
+                    if (localID.length && [GSAutoCompletedIDs containsObject:localID]) {
+                        rememberUnmatched = YES;
+                        traceEvent = @"probe_unmatched_after_auto";
+                    } else {
+                        GSCounts[@"probeMissingQueued"] =
+                            @([GSCounts[@"probeMissingQueued"] unsignedIntegerValue] + 1);
+                        markNeedsGo = YES;
+                        scheduleRelay = YES;
+                        traceEvent = @"probe_missing_queued";
+                    }
                 } else {
                     GSCounts[@"probeError"] = @([GSCounts[@"probeError"] unsignedIntegerValue] + 1);
                     traceEvent = @"probe_error";
@@ -507,6 +740,9 @@ static void GSFinish(id request, BOOL success, id errorObj, NSInteger errorCode)
     }
     if (traceEvent) {
         GSAppendTrace(localID, kind, traceEvent, nil);
+    }
+    if (scheduleRelay) {
+        GSScheduleAutoRelay(localID, kind, asset);
     }
 }
 static void GSBindCompletion(Class c, BOOL live) {
@@ -750,6 +986,12 @@ void GSInstallBackupRequests(void) {
     GSCounts = [NSMutableDictionary dictionary];
     GSTrace = [NSMutableArray array];
     GSReconciling = [NSCountedSet new];
+    GSProbeAutoQueue =
+        dispatch_queue_create("dev.tqmane.gunshot.probe-auto-relay", DISPATCH_QUEUE_SERIAL);
+    GSAutoInFlight = [NSMutableSet set];
+    GSAutoCompletedIDs = [NSMutableOrderedSet orderedSet];
+    GSAutoAssetCache = [NSMutableDictionary dictionary];
+    GSAutoAssetOrder = [NSMutableOrderedSet orderedSet];
     GSBindStart(asset);
     GSBindStart(live);
     GSBindCompletion(asset, NO);

@@ -145,5 +145,10 @@
   "Persists across app restarts until turned off": "Persists across app restarts until turned off",
   "Choose date…": "Choose date…",
   "Save": "Save",
-  "From now on": "From now on"
+  "From now on": "From now on",
+  "Clear failed uploads": "Clear failed uploads",
+  "No failed uploads": "No failed uploads",
+  "%lu failed items in queue": "%lu failed items in queue",
+  "Remove %lu failed records and free their staged local files?": "Remove %lu failed records and free their staged local files?",
+  "Remove record": "Remove record"
 }

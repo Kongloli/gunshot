@@ -11,7 +11,7 @@ func roleAllowed(role, op string) bool {
 	switch op {
 	case "conditions":
 		return role == "daemon"
-	case "upload_summary", "job", "ping", "list", "accounts", "options", "retry", "cancel", "clear_completed", "retry_failed":
+	case "upload_summary", "job", "ping", "list", "accounts", "options", "retry", "cancel", "clear_completed", "clear_failed", "remove", "retry_failed":
 		return role == "photos" || role == "googlephotos" || role == "settings"
 	case "begin", "append", "seal":
 		return role == "photos" || role == "googlephotos"
@@ -119,6 +119,29 @@ func (e *Engine) handle(r Request, role string) (any, error) {
 		clear(e.state.Jobs[len(next):]) // Release removed jobs held by the backing array.
 		e.state.Jobs = next
 		return nil, e.save()
+	case "clear_failed":
+		var removed []string
+		next := e.state.Jobs[:0]
+		for _, j := range e.state.Jobs {
+			if j.State == "failed" {
+				removed = append(removed, j.ID)
+				delete(e.jobsByID, j.ID)
+			} else {
+				next = append(next, j)
+			}
+		}
+		if len(removed) == 0 {
+			return nil, nil
+		}
+		clear(e.state.Jobs[len(next):])
+		e.state.Jobs = next
+		err := e.save()
+		if err == nil {
+			for _, id := range removed {
+				_ = os.RemoveAll(e.jobDir(id))
+			}
+		}
+		return nil, err
 	case "retry_failed":
 		changed := false
 		for _, j := range e.state.Jobs {
@@ -171,6 +194,24 @@ func (e *Engine) handle(r Request, role string) (any, error) {
 		}
 		j.resetRetry()
 		return nil, e.save()
+	case "remove":
+		if j.State != "failed" && j.State != "completed" && j.State != "cancelled" {
+			return nil, errRequest
+		}
+		delete(e.jobsByID, j.ID)
+		next := e.state.Jobs[:0]
+		for _, item := range e.state.Jobs {
+			if item.ID != j.ID {
+				next = append(next, item)
+			}
+		}
+		clear(e.state.Jobs[len(next):])
+		e.state.Jobs = next
+		err := e.save()
+		if err == nil {
+			_ = os.RemoveAll(e.jobDir(j.ID))
+		}
+		return nil, err
 	}
 	return nil, errRequest
 }

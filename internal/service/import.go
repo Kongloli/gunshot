@@ -124,25 +124,36 @@ func (e *Engine) seal(j *Job) (any, error) {
 	}
 	fingerprint := hex.EncodeToString(h.Sum(nil))
 	delete(e.importHashes, j.ID)
+	var replacedDirs []string
 	for _, old := range e.state.Jobs {
 		// Older builds could mark original completed from a saver hash match.
 		// Do not reuse that unverified completion for a new original request.
 		if j.Quality == "original" && old.State == "completed" && old.OriginalPolicy == 0 {
 			continue
 		}
-		if old.ID != j.ID && old.Fingerprint == fingerprint && old.State != "cancelled" {
-			j.State = "cancelled"
-			if err := e.save(); err != nil {
-				return nil, err
+		if old.ID != j.ID && old.Fingerprint == fingerprint {
+			if old.State == "failed" {
+				old.State = "cancelled"
+				replacedDirs = append(replacedDirs, e.jobDir(old.ID))
+				continue
 			}
-			_ = os.RemoveAll(e.jobDir(j.ID))
-			return map[string]any{"id": old.ID, "duplicate": true}, nil
+			if old.State != "cancelled" {
+				j.State = "cancelled"
+				if err := e.save(); err != nil {
+					return nil, err
+				}
+				_ = os.RemoveAll(e.jobDir(j.ID))
+				return map[string]any{"id": old.ID, "duplicate": true}, nil
+			}
 		}
 	}
 	j.Fingerprint = fingerprint
 	j.State = "pending"
 	if err := e.save(); err != nil {
 		return nil, err
+	}
+	for _, dir := range replacedDirs {
+		_ = os.RemoveAll(dir)
 	}
 	return map[string]any{"id": j.ID}, nil
 }

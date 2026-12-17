@@ -61,7 +61,7 @@ func TestJobIndexSurvivesRestartAndHistoryCleanup(t *testing.T) {
 }
 
 func TestNoOpQueueCommandsDoNotRewriteState(t *testing.T) {
-	for _, op := range []string{"configure", "clear_completed", "retry_failed"} {
+	for _, op := range []string{"configure", "clear_completed", "clear_failed", "retry_failed"} {
 		t.Run(op, func(t *testing.T) {
 			e := newEngine(t, nil)
 			importTest(t, e, "original")
@@ -152,6 +152,47 @@ func TestChangedOptionsAndRetryArePersisted(t *testing.T) {
 		if state.Options != options || saved.State != "pending" || saved.Attempts != 0 || saved.Next != 0 || saved.CancelRequested {
 			t.Fatal("changed options or retry reset was not persisted")
 		}
+	}
+}
+
+func TestClearFailedSingleRemoveAndFailedReimport(t *testing.T) {
+	e := newEngine(t, nil)
+	failedA := importTest(t, e, "original")
+	failedB := importTest(t, e, "saver")
+	pending := importTest(t, e, "quota")
+	failedA.State, failedB.State = "failed", "failed"
+	if err := e.save(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.handle(Request{Op: "remove", ID: pending.ID}, "settings"); err == nil {
+		t.Fatal("allowed removing unfinished pending job")
+	}
+	dirA := e.jobDir(failedA.ID)
+	if _, err := e.handle(Request{Op: "remove", ID: failedA.ID}, "settings"); err != nil {
+		t.Fatal(err)
+	}
+	if e.find(failedA.ID) != nil {
+		t.Fatal("removed job still indexed")
+	}
+	if _, err := os.Stat(dirA); !os.IsNotExist(err) {
+		t.Fatal("single remove left staging files on disk")
+	}
+	dirB := e.jobDir(failedB.ID)
+	if _, err := e.handle(Request{Op: "clear_failed"}, "settings"); err != nil {
+		t.Fatal(err)
+	}
+	if e.find(failedB.ID) != nil || e.find(pending.ID) == nil || len(e.state.Jobs) != 1 {
+		t.Fatal("clear_failed corrupted remaining queue")
+	}
+	if _, err := os.Stat(dirB); !os.IsNotExist(err) {
+		t.Fatal("clear_failed left staging files on disk")
+	}
+	failedC := importTest(t, e, "original")
+	failedC.State = "failed"
+	_ = e.save()
+	reimported := importTest(t, e, "original")
+	if reimported.State != "pending" || failedC.State != "cancelled" {
+		t.Fatalf("failed job blocked reimport: old=%s new=%s", failedC.State, reimported.State)
 	}
 }
 

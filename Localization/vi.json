@@ -145,5 +145,10 @@
   "Persists across app restarts until turned off": "Giữ nguyên sau khi khởi động lại ứng dụng cho đến khi tắt",
   "Choose date…": "Chọn ngày…",
   "Save": "Lưu",
-  "From now on": "Từ bây giờ"
+  "From now on": "Từ bây giờ",
+  "Clear failed uploads": "Xóa mục tải lên thất bại",
+  "No failed uploads": "Không có mục thất bại",
+  "%lu failed items in queue": "Có %lu mục thất bại trong hàng đợi",
+  "Remove %lu failed records and free their staged local files?": "Xóa %lu mục thất bại và giải phóng tệp tạm cục bộ?",
+  "Remove record": "Xóa mục này"
 }

@@ -790,6 +790,18 @@ int main(void) {
         assert(queued == beforeManualOld + 1 && nativePayload == probePayload &&
                [GSBackupRequestsSnapshot()[@"manualBypassed"] integerValue] == 1);
 
+        // Newly shot photos (< 30 min) skip ProbeCloud and upload directly in one pass.
+        GSSetNativeRoutingCutoff(nil);
+        NSUInteger beforeRecent = queued;
+        GMUAssetUploadRequest *recentPhoto =
+            Request(GMUAssetUploadRequest.class, primaryAccount.accountID);
+        recentPhoto.asset.creationDate = NSDate.date;
+        finished = successes + failures;
+        [recentPhoto start];
+        Drain(finished + 1);
+        assert(queued == beforeRecent + 1 && nativePayload == probePayload &&
+               [GSBackupRequestsSnapshot()[@"recentDirectUpload"] integerValue] == 1);
+
         GSSetNativeRoutingCutoff(nil);
         GSSetNativeRoutingProbeFirst(NO);
         GSClearUploadedUnmatched();
