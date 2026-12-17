@@ -49,11 +49,21 @@ type Job struct {
 	CancelRequested bool       `json:"cancelRequested,omitempty"`
 	Owner           string     `json:"owner"`
 }
+type FailureRecord struct {
+	Timestamp int64  `json:"ts"`
+	MediaType string `json:"mediaType"`
+	Quality   string `json:"quality"`
+	Phase     string `json:"phase"`
+	Code      string `json:"code"`
+	Detail    string `json:"detail"`
+	Attempts  int    `json:"attempts"`
+}
 type State struct {
-	CompletionRevision uint64  `json:"completionRevision,omitempty"`
-	Version            int     `json:"version"`
-	Options            Options `json:"options"`
-	Jobs               []*Job  `json:"jobs"`
+	CompletionRevision uint64          `json:"completionRevision,omitempty"`
+	Version            int             `json:"version"`
+	Options            Options         `json:"options"`
+	Jobs               []*Job          `json:"jobs"`
+	RecentFailures     []FailureRecord `json:"recentFailures,omitempty"`
 }
 type Request struct {
 	NativeID  string     `json:"nativeID,omitempty"`

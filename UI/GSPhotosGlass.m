@@ -682,7 +682,7 @@ void GSInstallPhotosGlass(void) {
         });
         return;
     }
-    if (GSInstalled || !GSPhotosGlassAvailable())
+    if (!GSPhotosGlassEnabled() || GSInstalled || !GSPhotosGlassAvailable())
         return;
     GSControllers = NSHashTable.weakObjectsHashTable;
     GSPairs = NSHashTable.weakObjectsHashTable;
@@ -768,9 +768,11 @@ NSDictionary *GSPhotosGlassSnapshot(void) {
 }
 __attribute__((constructor)) static void GSLoadPhotosGlass(void) {
     @autoreleasepool {
-        GSBootGlassEnabled =
-            [NSUserDefaults.standardUserDefaults boolForKey:GSDesignCompatibilityOverride];
-        GSDesignOverrideApplied = GSBootGlassEnabled;
+        [NSUserDefaults.standardUserDefaults removeObjectForKey:GSPhotosGlassPreference];
+        [NSUserDefaults.standardUserDefaults removeObjectForKey:GSDesignCompatibilityOverride];
+        GSBootGlassEnabled = NO;
+        GSDesignOverrideApplied = NO;
+        return;
         if (!GSPhotosHostSupported())
             return;
         GSBootGlassEnabled = GSPhotosGlassEnabled() && GSPhotosGlassHostVersionSupported();

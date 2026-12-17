@@ -134,5 +134,16 @@
   "Upload all accessible photos and videos": "Upload all accessible photos and videos",
   "Add %lu items to the queue? Originals are prepared one at a time. Keep the app open.": "Add %lu items to the queue? Originals are prepared one at a time. Keep the app open.",
   "No accessible photos in this album. Check photo permissions.": "No accessible photos in this album. Check photo permissions.",
-  "Developer": "Developer"
+  "Developer": "Developer",
+  "Cloud check skips photos already in Google Photos. Older photos before the cutoff date are not auto-uploaded; manual backup actions always upload through GoToHP.": "Cloud check skips photos already in Google Photos. Older photos before the cutoff date are not auto-uploaded; manual backup actions always upload through GoToHP.",
+  "Check cloud before uploading": "Check cloud before uploading",
+  "Only back up photos taken after": "Only back up photos taken after",
+  "Skipped %lu · Queued %lu": "Skipped %lu · Queued %lu",
+  "Check cloud fingerprint first · Upload missing items only": "Check cloud fingerprint first · Upload missing items only",
+  "All photos": "All photos",
+  "After %@": "After %@",
+  "Persists across app restarts until turned off": "Persists across app restarts until turned off",
+  "Choose date…": "Choose date…",
+  "Save": "Save",
+  "From now on": "From now on"
 }

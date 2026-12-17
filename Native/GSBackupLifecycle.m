@@ -2,6 +2,7 @@
 #import "GSUploadMonitor.h"
 #import "GSNativeRouting.h"
 #import "GSPhotosIntegration.h"
+#import "GSUploadDiagnostics.h"
 
 static void GSSampleHost(void) {
     BOOL foreground =
@@ -19,6 +20,8 @@ void GSStartBackupIntegration(void) {
         return;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
+        GSEnsureNativeRoutingDefaults();
+        GSRestoreUploadDiagnosticsPreference();
         GSInstallNativeRouting();
         GSInstallPhotosIntegration();
         for (NSString *name in @[

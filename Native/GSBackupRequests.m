@@ -9,13 +9,24 @@
 #import <objc/runtime.h>
 #import <objc/message.h>
 #include <math.h>
+#include <stdint.h>
 
-// Audited manual/automatic backup: Go commits, then native lookup confirms the
-// remote item. Block native payload fallback; report success only after lookup.
+typedef NS_ENUM(NSInteger, GSBackupPhase) {
+    GSBackupPhaseGoUpload = 0,
+    GSBackupPhaseProbeCloud,
+    GSBackupPhaseReconcileAfterGo,
+    GSBackupPhaseSkipCutoff
+};
+
+// Audited manual/automatic backup: optional guarded native cloud probe first,
+// Go commit when missing, then native lookup confirmation. Never allow native payload upload.
 @interface GSBackupTransfer : NSObject
 @property (atomic) BOOL cancelled;
 @property (atomic) BOOL cancelGo;
 @property (atomic) BOOL reconciling;
+@property (atomic) GSBackupPhase phase;
+@property (atomic) BOOL payloadBlocked;
+@property (atomic) uint64_t startBlockEpoch;
 @property (atomic) BOOL finished;
 @property (atomic) double progress;
 @property (atomic, copy) NSString *jobID;
@@ -23,30 +34,112 @@
 // SSO userID string; native request credentials.accountID is a separate object.
 @property (nonatomic, copy) NSString *identityIdentifier;
 @property (nonatomic, copy) NSString *localID;
+@property (nonatomic, copy) NSString *mediaKind;
 @end
 @implementation GSBackupTransfer
 @end
+
 static char GSTransferKey;
 static BOOL GSInstalled;
 static NSObject *GSLock;
 static NSMutableDictionary *GSCounts;
+static NSMutableArray *GSTrace;
+static uint64_t GSBlockedEpoch;
+static const NSUInteger GSTraceLimit = 200;
 // Each overlapping request owns one registration, even for the same asset.
 static NSCountedSet *GSReconciling;
+
 static void GSCount(NSString *key) {
     @synchronized(GSLock) {
         GSCounts[key] = @([GSCounts[key] unsignedIntegerValue] + 1);
+    }
+}
+static NSString *GSAssetDigest(NSString *localID) {
+    if (!localID.length) {
+        return @"unknown";
+    }
+    const uint8_t *bytes = (const uint8_t *)localID.UTF8String;
+    uint32_t hash = 2166136261u;
+    for (size_t i = 0; bytes && bytes[i] != 0; i++) {
+        hash ^= bytes[i];
+        hash *= 16777619u;
+    }
+    return [NSString stringWithFormat:@"%08x", hash];
+}
+static NSString *GSAssetKind(PHAsset *asset) {
+    if (![asset isKindOfClass:PHAsset.class]) {
+        return @"unknown";
+    }
+    if (asset.mediaSubtypes & PHAssetMediaSubtypePhotoLive) {
+        return @"livePhoto";
+    }
+    return asset.mediaType == PHAssetMediaTypeVideo ? @"video" : @"image";
+}
+static void GSAppendTrace(NSString *localID, NSString *kind, NSString *event, NSString *detail) {
+    if (!GSLock) {
+        return;
+    }
+    long long ts = (long long)([NSDate.date timeIntervalSince1970] * 1000.0);
+    NSMutableDictionary *entry = [NSMutableDictionary dictionaryWithDictionary:@{
+        @"ts" : @(ts),
+        @"asset" : GSAssetDigest(localID),
+        @"kind" : kind ?: @"unknown",
+        @"event" : event ?: @"unknown"
+    }];
+    if (detail.length) {
+        entry[@"detail"] = detail;
+    }
+    @synchronized(GSLock) {
+        if (GSTrace.count >= GSTraceLimit) {
+            [GSTrace removeObjectAtIndex:0];
+        }
+        [GSTrace addObject:entry];
+    }
+}
+static NSString *GSSafeNSErrorTag(NSError *error) {
+    if (![error isKindOfClass:NSError.class] || !error.domain.length) {
+        return nil;
+    }
+    return [NSString stringWithFormat:@"%@:%ld", error.domain, (long)error.code];
+}
+static BOOL GSErrorIsBlockedPayload(id errorObj) {
+    id current = errorObj;
+    for (int depth = 0; depth < 4 && [current isKindOfClass:NSError.class]; depth++) {
+        NSError *err = (NSError *)current;
+        if ([err.domain isEqualToString:@"GoToHP.Backup"] && err.code == 4) {
+            return YES;
+        }
+        current = err.userInfo[NSUnderlyingErrorKey];
+    }
+    return NO;
+}
+static void GSNotePayloadBlocked(id request) {
+    GSBackupTransfer *t = request ? objc_getAssociatedObject(request, &GSTransferKey) : nil;
+    if (t) {
+        t.payloadBlocked = YES;
+    }
+    @synchronized(GSLock) {
+        GSBlockedEpoch++;
+        GSCounts[@"nativePayloadBlocked"] =
+            @([GSCounts[@"nativePayloadBlocked"] unsignedIntegerValue] + 1);
     }
 }
 BOOL GSBackupRequestsAvailable(void) {
     return GSInstalled;
 }
 NSDictionary *GSBackupRequestsSnapshot(void) {
-    if (!GSInstalled)
+    if (!GSInstalled) {
         return @{@"available" : @NO};
+    }
     @synchronized(GSLock) {
         NSMutableDictionary *d = [GSCounts mutableCopy];
         d[@"available"] = @YES;
         d[@"enabled"] = GSNativeRoutingEnabled() ? @YES : @NO;
+        d[@"probeFirstEnabled"] = GSNativeRoutingProbeFirstEnabled() ? @YES : @NO;
+        d[@"cutoffActive"] = GSNativeRoutingCutoff() != nil ? @YES : @NO;
+        d[@"uploadedUnmatchedCount"] = @(GSNativeRoutingUploadedUnmatchedCount());
+        d[@"needsGoUploadCount"] = @(GSNeedsGoUploadCount());
+        d[@"recentTrace"] = [GSTrace copy];
         return d;
     }
 }
@@ -58,26 +151,27 @@ static void GSFail(id request, NSInteger code) {
                    NSLocalizedDescriptionKey : GSL(
                        @"Check the GoToHP queue for details. Native upload has not been used.")
                }];
-    if (GSPhotosCompletionForClass(object_getClass(request)) == GSPhotosCompletionCode)
+    if (GSPhotosCompletionForClass(object_getClass(request)) == GSPhotosCompletionCode) {
         // The legacy native API constructs an NSError from a numeric failure code.
         ((void (*)(id, SEL, BOOL, id, NSInteger))objc_msgSend)(
             request, NSSelectorFromString(GSPhotosAssetCompletion(object_getClass(request))), NO,
             nil, code);
-    else if (GSPhotosObjectHasMethod(
-                 request, @"didCompleteWithSuccess:resultantMediaItem:error:", "v36@0:8B16@20@28"))
+    } else if (GSPhotosObjectHasMethod(request, @"didCompleteWithSuccess:resultantMediaItem:error:",
+                                       "v36@0:8B16@20@28")) {
         ((void (*)(id, SEL, BOOL, id, id))objc_msgSend)(
             request, NSSelectorFromString(@"didCompleteWithSuccess:resultantMediaItem:error:"), NO,
             nil, error);
-    else if (GSPhotosObjectHasMethod(request, @"handleError:", "v24@0:8@16"))
+    } else if (GSPhotosObjectHasMethod(request, @"handleError:", "v24@0:8@16")) {
         ((void (*)(id, SEL, id))objc_msgSend)(request, NSSelectorFromString(@"handleError:"),
                                               error);
-    else if (GSPhotosObjectHasMethod(request, @"handleErrorWithCode:", "v24@0:8q16"))
+    } else if (GSPhotosObjectHasMethod(request, @"handleErrorWithCode:", "v24@0:8q16")) {
         ((void (*)(id, SEL, NSInteger))objc_msgSend)(
             request, NSSelectorFromString(@"handleErrorWithCode:"), code);
-    else if (GSPhotosObjectHasMethod(request,
-                                     @"didCompleteWithError:resultantMediaItem:", "v32@0:8@16@24"))
+    } else if (GSPhotosObjectHasMethod(
+                   request, @"didCompleteWithError:resultantMediaItem:", "v32@0:8@16@24")) {
         ((void (*)(id, SEL, id, id))objc_msgSend)(
             request, NSSelectorFromString(@"didCompleteWithError:resultantMediaItem:"), error, nil);
+    }
 }
 static BOOL GSCanPrepare(NSDictionary *options) {
 #if GS_JAILED
@@ -105,19 +199,23 @@ static BOOL GSStillAuthorized(GSBackupTransfer *transfer) {
 static void GSReportProgress(id request, GSBackupTransfer *transfer, NSDictionary *state) {
     NSNumber *uploaded = state[@"uploaded"], *total = state[@"total"];
     if (![uploaded isKindOfClass:NSNumber.class] || ![total isKindOfClass:NSNumber.class] ||
-        !isfinite(uploaded.doubleValue) || !isfinite(total.doubleValue) || total.doubleValue <= 0)
+        !isfinite(uploaded.doubleValue) || !isfinite(total.doubleValue) || total.doubleValue <= 0) {
         return;
+    }
     double progress = fmin(1, fmax(0, uploaded.doubleValue / total.doubleValue));
     dispatch_async(dispatch_get_main_queue(), ^{
         if (transfer.cancelled || transfer.finished || transfer.reconciling ||
-            transfer.progress == progress)
+            transfer.progress == progress) {
             return;
+        }
         if (!GSNativeIdentityMatches(transfer.identityIdentifier) ||
             !GSNativeAccountMatches(
-                GSPhotosGetObject(GSPhotosGetObject(request, @"credentials"), @"accountID")))
+                GSPhotosGetObject(GSPhotosGetObject(request, @"credentials"), @"accountID"))) {
             return;
-        if (!GSPhotosObjectHasMethod(request, @"progress", "d16@0:8"))
+        }
+        if (!GSPhotosObjectHasMethod(request, @"progress", "d16@0:8")) {
             return;
+        }
         transfer.progress = progress;
         id delegate = GSPhotosGetObject(request, @"delegate");
         if (GSPhotosObjectHasMethod(delegate, @"uploadRequestDidProgress:", "v24@0:8@16")) {
@@ -127,11 +225,26 @@ static void GSReportProgress(id request, GSBackupTransfer *transfer, NSDictionar
         }
     });
 }
+static void GSStartNativeLookupOnly(id request, SEL selector, IMP original, NSString *localID,
+                                    NSString *kind, GSBackupPhase phase) {
+    GSBackupTransfer *lookup = [GSBackupTransfer new];
+    lookup.localID = localID;
+    lookup.mediaKind = kind;
+    lookup.phase = phase;
+    lookup.reconciling = YES;
+    @synchronized(GSLock) {
+        lookup.startBlockEpoch = GSBlockedEpoch;
+        [GSReconciling addObject:lookup.localID];
+    }
+    objc_setAssociatedObject(request, &GSTransferKey, lookup, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    ((void (*)(id, SEL))original)(request, selector);
+}
 static void GSStart(id request, SEL selector, IMP original) {
     GSBackupTransfer *existing = objc_getAssociatedObject(request, &GSTransferKey);
     if (existing) {
-        if (existing.reconciling)
+        if (existing.reconciling) {
             ((void (*)(id, SEL))original)(request, selector);
+        }
         return;
     }
     if (!GSNativeRoutingEnabled()) {
@@ -145,27 +258,61 @@ static void GSStart(id request, SEL selector, IMP original) {
         GSFail(request, 1);
         return;
     }
+    NSString *localID = asset.localIdentifier ?: @"";
+    NSString *kind = GSAssetKind(asset);
     BOOL reconciling;
     @synchronized(GSLock) {
-        reconciling = [GSReconciling containsObject:asset.localIdentifier];
+        reconciling = localID.length && [GSReconciling containsObject:localID];
     }
     if (reconciling) {
         ((void (*)(id, SEL))original)(request, selector);
         return;
     }
+    BOOL manual = GSConsumeManualBackupAsset(localID);
+    if (manual) {
+        (void)GSConsumeNeedsGoUpload(localID);
+        GSCount(@"manualBypassed");
+        GSAppendTrace(localID, kind, @"manual_bypass", nil);
+    } else {
+        BOOL beforeCutoff = GSNativeRoutingSkipsAsset(asset);
+        BOOL unmatched = !beforeCutoff && GSNativeRoutingUploadedUnmatched(localID);
+        if (beforeCutoff || unmatched) {
+            (void)GSConsumeNeedsGoUpload(localID);
+            GSCount(beforeCutoff ? @"skippedBeforeCutoff" : @"skippedAlreadyUploaded");
+            GSAppendTrace(localID, kind, beforeCutoff ? @"skip_cutoff" : @"skip_unmatched", nil);
+            GSStartNativeLookupOnly(request, selector, original, localID, kind,
+                                    GSBackupPhaseSkipCutoff);
+            return;
+        }
+        if (GSNativeRoutingProbeFirstEnabled()) {
+            if (!GSConsumeNeedsGoUpload(localID)) {
+                GSCount(@"probeStarted");
+                GSStartNativeLookupOnly(request, selector, original, localID, kind,
+                                        GSBackupPhaseProbeCloud);
+                return;
+            }
+            GSAppendTrace(localID, kind, @"probe_handoff_go", nil);
+        } else {
+            (void)GSConsumeNeedsGoUpload(localID);
+        }
+    }
     GSBackupTransfer *transfer = [GSBackupTransfer new];
-    transfer.localID = asset.localIdentifier;
+    transfer.localID = localID;
+    transfer.mediaKind = kind;
+    transfer.phase = GSBackupPhaseGoUpload;
     objc_setAssociatedObject(request, &GSTransferKey, transfer, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     GSCount(@"intercepted");
     dispatch_async(dispatch_get_main_queue(), ^{
         NSDictionary *account = GSNativeAccountSummary();
         NSString *destination = GSNativeRoutingAccount();
-        if (transfer.cancelled)
+        if (transfer.cancelled) {
             return;
+        }
         if (![destination isEqual:account[@"email"]] ||
             !GSNativeAccountMatches(
                 GSPhotosGetObject(GSPhotosGetObject(request, @"credentials"), @"accountID"))) {
             GSCount(@"accountMismatch");
+            GSAppendTrace(localID, kind, @"account_mismatch", nil);
             GSFail(request, 2);
             return;
         }
@@ -175,23 +322,26 @@ static void GSStart(id request, SEL selector, IMP original) {
             NSError *error = nil;
             NSDictionary *accounts = GSRequest(@{@"op" : @"accounts"}, &error);
             NSDictionary *options = error ? nil : GSRequest(@{@"op" : @"options"}, &error);
-            if (![accounts[@"selected"] isEqual:destination])
+            if (![accounts[@"selected"] isEqual:destination]) {
                 error = [NSError errorWithDomain:@"GoToHP.Backup" code:2 userInfo:nil];
+            }
             NSDate *prepareDeadline = [NSDate dateWithTimeIntervalSinceNow:24 * 60 * 60];
             while (!error && !transfer.cancelled && !GSCanPrepare(options) &&
                    prepareDeadline.timeIntervalSinceNow > 0) {
                 [NSThread sleepForTimeInterval:1];
                 options = GSRequest(@{@"op" : @"options"}, &error);
             }
-            if (!GSCanPrepare(options))
+            if (!GSCanPrepare(options)) {
                 error = [NSError errorWithDomain:@"GoToHP.Backup" code:5 userInfo:nil];
+            }
             __block BOOL authorized = NO;
             dispatch_sync(dispatch_get_main_queue(), ^{
                 authorized = GSStillAuthorized(transfer);
             });
             if (!authorized) {
-                if (!error && !transfer.cancelled)
+                if (!error && !transfer.cancelled) {
                     GSCount(@"authorizationChanged");
+                }
                 error = [NSError errorWithDomain:@"GoToHP.Backup" code:2 userInfo:nil];
             }
             NSURL *directory =
@@ -199,18 +349,26 @@ static void GSStart(id request, SEL selector, IMP original) {
                                            stringByAppendingPathComponent:NSUUID.UUID.UUIDString]
                            isDirectory:YES];
             NSArray *files = nil;
+            NSError *exportError = nil;
             if (!error && [NSFileManager.defaultManager createDirectoryAtURL:directory
                                                  withIntermediateDirectories:YES
                                                                   attributes:@{
                                                                       NSFilePosixPermissions : @0700
                                                                   }
-                                                                       error:&error])
-                files = GSExportAsset(asset, directory, &error);
+                                                                       error:&error]) {
+                files = GSExportAsset(asset, directory, &exportError);
+                if (!files && exportError) {
+                    error = exportError;
+                    GSCount(@"exportFailed");
+                    GSAppendTrace(localID, kind, @"export_failed", GSSafeNSErrorTag(exportError));
+                }
+            }
             dispatch_sync(dispatch_get_main_queue(), ^{
                 authorized = GSStillAuthorized(transfer);
             });
-            if (files && !authorized && !transfer.cancelled)
+            if (files && !authorized && !transfer.cancelled) {
                 GSCount(@"authorizationChanged");
+            }
             NSString *job =
                 (authorized && files)
                     ? GSImportFiles(files, destination, options[@"quality"] ?: @"original",
@@ -218,33 +376,44 @@ static void GSStart(id request, SEL selector, IMP original) {
                     : nil;
             [NSFileManager.defaultManager removeItemAtURL:directory error:nil];
             transfer.jobID = job;
-            if (job && transfer.cancelled && transfer.cancelGo)
+            if (job && transfer.cancelled && transfer.cancelGo) {
                 GSRequest(@{@"op" : @"cancel", @"id" : job}, nil);
-            if (job)
+            }
+            if (job) {
                 GSCount(@"queued");
+            }
             BOOL completed = NO;
+            NSString *lastJobError = nil;
             NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:24 * 60 * 60];
             while (job && !transfer.cancelled && deadline.timeIntervalSinceNow > 0) {
                 @autoreleasepool {
                     NSDictionary *state = GSRequest(@{@"op" : @"job", @"id" : job}, &error);
-                    if (!state)
+                    if (!state) {
                         break;
+                    }
                     GSReportProgress(request, transfer, state);
                     NSString *phase = state[@"state"];
+                    if ([state[@"error"] isKindOfClass:NSString.class]) {
+                        lastJobError = state[@"error"];
+                    }
                     if ([phase isEqual:@"completed"]) {
                         completed = [state[@"mediaKey"] length] > 0;
                         break;
                     }
-                    if ([phase isEqual:@"failed"] || [phase isEqual:@"cancelled"])
+                    if ([phase isEqual:@"failed"] || [phase isEqual:@"cancelled"]) {
                         break;
+                    }
                     [NSThread sleepForTimeInterval:1];
                 }
             }
             dispatch_async(dispatch_get_main_queue(), ^{
-                if (transfer.cancelled)
+                if (transfer.cancelled) {
                     return;
+                }
                 if (!completed) {
                     GSCount(@"failed");
+                    GSAppendTrace(localID, kind, @"go_failed",
+                                  lastJobError ?: GSSafeNSErrorTag(error));
                     GSFail(request, 3);
                     return;
                 }
@@ -257,12 +426,16 @@ static void GSStart(id request, SEL selector, IMP original) {
                 }
                 // Refresh native backup state from the server; GSGuard blocks re-upload.
                 @synchronized(GSLock) {
-                    if (transfer.cancelled || transfer.finished)
+                    if (transfer.cancelled || transfer.finished) {
                         return;
+                    }
                     transfer.reconciling = YES;
+                    transfer.phase = GSBackupPhaseReconcileAfterGo;
+                    transfer.startBlockEpoch = GSBlockedEpoch;
                     [GSReconciling addObject:transfer.localID];
                 }
                 GSCount(@"reconciling");
+                GSAppendTrace(localID, kind, @"go_completed_reconciling", nil);
                 ((void (*)(id, SEL))original)(request, selector);
             });
         });
@@ -270,57 +443,109 @@ static void GSStart(id request, SEL selector, IMP original) {
 }
 static void GSReplace(Class c, SEL s, IMP replacement) {
     Method m = class_getInstanceMethod(c, s);
-    if (!class_addMethod(c, s, replacement, method_getTypeEncoding(m)))
+    if (!class_addMethod(c, s, replacement, method_getTypeEncoding(m))) {
         method_setImplementation(class_getInstanceMethod(c, s), replacement);
+    }
 }
-static void GSFinish(id request, BOOL success) {
+static void GSFinish(id request, BOOL success, id errorObj, NSInteger errorCode) {
     GSBackupTransfer *t = objc_getAssociatedObject(request, &GSTransferKey);
+    BOOL markNeedsGo = NO;
+    BOOL rememberUnmatched = NO;
+    NSString *traceEvent = nil;
+    NSString *localID = nil;
+    NSString *kind = nil;
     @synchronized(GSLock) {
-        if (!t || t.finished)
+        if (!t || t.finished) {
             return;
+        }
         t.finished = YES;
-        if (success)
+        localID = t.localID;
+        kind = t.mediaKind;
+        if (success) {
             t.progress = 1;
-        if (t.reconciling && !t.cancelled)
+        }
+        if (t.reconciling && !t.cancelled && t.localID) {
             [GSReconciling removeObject:t.localID];
-        if (t.reconciling)
-            GSCount(success ? @"nativeReconciled" : @"reconcileFailed");
+        }
+        if (t.phase == GSBackupPhaseProbeCloud) {
+            if (success) {
+                GSCounts[@"probeCloudMatched"] =
+                    @([GSCounts[@"probeCloudMatched"] unsignedIntegerValue] + 1);
+                traceEvent = @"probe_cloud_matched";
+            } else if (!t.cancelled) {
+                BOOL blocked = t.payloadBlocked || errorCode == 4 ||
+                               GSErrorIsBlockedPayload(errorObj) ||
+                               (GSBlockedEpoch != t.startBlockEpoch);
+                if (blocked) {
+                    GSCounts[@"probeMissingQueued"] =
+                        @([GSCounts[@"probeMissingQueued"] unsignedIntegerValue] + 1);
+                    markNeedsGo = YES;
+                    traceEvent = @"probe_missing_queued";
+                } else {
+                    GSCounts[@"probeError"] = @([GSCounts[@"probeError"] unsignedIntegerValue] + 1);
+                    traceEvent = @"probe_error";
+                }
+            }
+        } else if (t.reconciling) {
+            NSString *counter = success ? @"nativeReconciled" : @"reconcileFailed";
+            GSCounts[counter] = @([GSCounts[counter] unsignedIntegerValue] + 1);
+            if (t.phase == GSBackupPhaseReconcileAfterGo) {
+                traceEvent = success ? @"reconcile_ok" : @"reconcile_failed";
+                if (!success && !t.cancelled) {
+                    rememberUnmatched = YES;
+                }
+            } else {
+                traceEvent = success ? @"skip_cloud_matched" : @"skip_blocked";
+            }
+        }
+    }
+    if (markNeedsGo) {
+        GSMarkNeedsGoUpload(localID);
+    }
+    if (rememberUnmatched) {
+        GSRememberUploadedUnmatched(localID);
+    }
+    if (traceEvent) {
+        GSAppendTrace(localID, kind, traceEvent, nil);
     }
 }
 static void GSBindCompletion(Class c, BOOL live) {
     SEL s = NSSelectorFromString(live ? @"didCompleteWithError:resultantMediaItem:"
                                       : GSPhotosAssetCompletion(c));
     IMP old = method_getImplementation(class_getInstanceMethod(c, s));
-    if (live)
+    if (live) {
         GSReplace(c, s, imp_implementationWithBlock(^(id request, id error, id result) {
-                      GSFinish(request, error == nil);
+                      GSFinish(request, error == nil, error, 0);
                       ((void (*)(id, SEL, id, id))old)(request, s, error, result);
                   }));
-    else if (GSPhotosCompletionForClass(c) == GSPhotosCompletionCode)
+    } else if (GSPhotosCompletionForClass(c) == GSPhotosCompletionCode) {
         GSReplace(
             c, s,
             imp_implementationWithBlock(^(id request, BOOL success, id result, NSInteger code) {
-                GSFinish(request, success);
+                GSFinish(request, success, nil, code);
                 ((void (*)(id, SEL, BOOL, id, NSInteger))old)(request, s, success, result, code);
             }));
-    else
+    } else {
         GSReplace(c, s,
                   imp_implementationWithBlock(^(id request, BOOL success, id result, id error) {
-                      GSFinish(request, success && error == nil);
+                      GSFinish(request, success && error == nil, error, 0);
                       ((void (*)(id, SEL, BOOL, id, id))old)(request, s, success, result, error);
                   }));
+    }
 }
 static BOOL GSRequestClassMatches(Class c) {
-    if (!c)
+    if (!c) {
         return NO;
+    }
     for (NSArray *entry in @[
              @[ @"start", @"v16@0:8" ], @[ @"cancel", @"v16@0:8" ],
              @[ @"shouldTimeout", @"B16@0:8" ], @[ @"didStart", @"B16@0:8" ],
              @[ @"asset", @"@16@0:8" ], @[ @"credentials", @"@16@0:8" ]
          ]) {
         Method m = class_getInstanceMethod(c, NSSelectorFromString(entry[0]));
-        if (!m || strcmp(method_getTypeEncoding(m), [entry[1] UTF8String]))
+        if (!m || strcmp(method_getTypeEncoding(m), [entry[1] UTF8String])) {
             return NO;
+        }
     }
     return YES;
 }
@@ -348,27 +573,30 @@ static void GSBindStart(Class c) {
               }));
     SEL cancel = NSSelectorFromString(@"cancel");
     IMP oldCancel = method_getImplementation(class_getInstanceMethod(c, cancel));
-    GSReplace(c, cancel, imp_implementationWithBlock(^(id request) {
+    GSReplace(cancel ? c : nil, cancel, imp_implementationWithBlock(^(id request) {
                   GSBackupTransfer *t = objc_getAssociatedObject(request, &GSTransferKey);
                   t.cancelGo = GSUploadHostForeground();
                   @synchronized(GSLock) {
-                      if (t.reconciling && !t.finished && !t.cancelled)
+                      if (t.reconciling && !t.finished && !t.cancelled && t.localID) {
                           [GSReconciling removeObject:t.localID];
+                      }
                       t.cancelled = YES;
                   }
                   // Background cancellation preserves the Go job for foreground resumption.
-                  if (t.jobID && t.cancelGo)
+                  if (t.jobID && t.cancelGo) {
                       dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
                           GSRequest(@{@"op" : @"cancel", @"id" : t.jobID}, nil);
                       });
+                  }
                   ((void (*)(id, SEL))oldCancel)(request, cancel);
               }));
 }
 static void GSBindProgress(Class c) {
     SEL selector = NSSelectorFromString(@"progress");
     if (!GSPhotosHasMethod(c, @"progress", "d16@0:8") ||
-        !GSPhotosHasMethod(c, @"delegate", "@16@0:8"))
+        !GSPhotosHasMethod(c, @"delegate", "@16@0:8")) {
         return;
+    }
     IMP original = method_getImplementation(class_getInstanceMethod(c, selector));
     // Live Photo progress is computed from native child uploads and has no setter.
     // Both request types expose Go's byte progress through the same native getter.
@@ -387,7 +615,7 @@ static BOOL GSBlockNative(void) {
 }
 static void GSGuard(id request, SEL selector, IMP original) {
     if (GSBlockNative() || objc_getAssociatedObject(request, &GSTransferKey)) {
-        GSCount(@"nativePayloadBlocked");
+        GSNotePayloadBlocked(request);
         GSFail(request, 4);
         return;
     }
@@ -398,35 +626,37 @@ static void GSBindBackground(Class c) {
     if (!GSRequestClassMatches(c) || !GSPhotosHasMethod(c, @"finishUpload", "v16@0:8") ||
         !GSPhotosHasMethod(c, @"blueprintDidComplete:mediaItem:error:", "v36@0:8B16@20@28") ||
         !GSPhotosHasMethod(c, @"beginUploadMediaRequestWithFingerprint:", "v24@0:8@16") ||
-        (!objectError && !GSPhotosHasMethod(c, @"handleErrorWithCode:", "v24@0:8q16")))
+        (!objectError && !GSPhotosHasMethod(c, @"handleErrorWithCode:", "v24@0:8q16"))) {
         return;
+    }
     GSBindStart(c);
     GSBindProgress(c);
     // Existence matches finish directly; they never invoke blueprint completion.
     SEL finish = NSSelectorFromString(@"finishUpload");
     IMP oldFinish = method_getImplementation(class_getInstanceMethod(c, finish));
     GSReplace(c, finish, imp_implementationWithBlock(^(id request) {
-                  GSFinish(request, YES);
+                  GSFinish(request, YES, nil, 0);
                   ((void (*)(id, SEL))oldFinish)(request, finish);
               }));
     SEL failure = NSSelectorFromString(objectError ? @"handleError:" : @"handleErrorWithCode:");
     IMP oldFailure = method_getImplementation(class_getInstanceMethod(c, failure));
-    if (objectError)
+    if (objectError) {
         GSReplace(c, failure, imp_implementationWithBlock(^(id request, id error) {
-                      GSFinish(request, NO);
+                      GSFinish(request, NO, error, 0);
                       ((void (*)(id, SEL, id))oldFailure)(request, failure, error);
                   }));
-    else
+    } else {
         GSReplace(c, failure, imp_implementationWithBlock(^(id request, NSInteger code) {
-                      GSFinish(request, NO);
+                      GSFinish(request, NO, nil, code);
                       ((void (*)(id, SEL, NSInteger))oldFailure)(request, failure, code);
                   }));
+    }
     // Both audited versions use NSError here; early failures use handleError above.
     SEL blueprint = NSSelectorFromString(@"blueprintDidComplete:mediaItem:error:");
     IMP oldBlueprint = method_getImplementation(class_getInstanceMethod(c, blueprint));
     GSReplace(c, blueprint,
               imp_implementationWithBlock(^(id request, BOOL success, id result, id error) {
-                  GSFinish(request, success && error == nil);
+                  GSFinish(request, success && error == nil, error, 0);
                   ((void (*)(id, SEL, BOOL, id, id))oldBlueprint)(request, blueprint, success,
                                                                   result, error);
               }));
@@ -435,7 +665,7 @@ static void GSBindBackground(Class c) {
     IMP oldUpload = method_getImplementation(class_getInstanceMethod(c, upload));
     GSReplace(c, upload, imp_implementationWithBlock(^(id request, id fingerprint) {
                   if (GSBlockNative() || objc_getAssociatedObject(request, &GSTransferKey)) {
-                      GSCount(@"nativePayloadBlocked");
+                      GSNotePayloadBlocked(request);
                       GSFail(request, 4);
                       return;
                   }
@@ -461,11 +691,13 @@ static void GSBindScotty(void) {
                               done);
                           return;
                       }
-                      GSCount(@"nativePayloadBlocked");
-                      if (released)
+                      GSNotePayloadBlocked(nil);
+                      if (released) {
                           ((void (^)(void))released)();
-                      if (done)
+                      }
+                      if (done) {
                           done(nil, [NSError errorWithDomain:@"GoToHP.Backup" code:4 userInfo:nil]);
+                      }
                   }));
     }
     SEL stateless = NSSelectorFromString(
@@ -482,34 +714,41 @@ static void GSBindScotty(void) {
                                                                      cellular, progress, done);
                           return;
                       }
-                      GSCount(@"nativePayloadBlocked");
-                      if (done)
+                      GSNotePayloadBlocked(nil);
+                      if (done) {
                           done(nil, [NSError errorWithDomain:@"GoToHP.Backup" code:4 userInfo:nil]);
+                      }
                   }));
     }
 }
 void GSInstallBackupRequests(void) {
-    if (GSInstalled || !GSIsGooglePhotos() || !GSPhotosHostSupported())
+    if (GSInstalled || !GSIsGooglePhotos() || !GSPhotosHostSupported()) {
         return;
+    }
     Class asset = NSClassFromString(@"GMUAssetUploadRequest"),
           live = NSClassFromString(@"GMULivePhotoSingleUploadRequest"),
           base = NSClassFromString(@"GMUUploadRequest");
-    if (!GSRequestClassMatches(asset) || !GSRequestClassMatches(live))
+    if (!GSRequestClassMatches(asset) || !GSRequestClassMatches(live)) {
         return;
+    }
     Method fetch = class_getInstanceMethod(base, NSSelectorFromString(@"startFetcher"));
-    if (!fetch || strcmp(method_getTypeEncoding(fetch), "v16@0:8"))
+    if (!fetch || strcmp(method_getTypeEncoding(fetch), "v16@0:8")) {
         return;
-    if (GSPhotosCompletionForClass(asset) == GSPhotosCompletionUnavailable)
+    }
+    if (GSPhotosCompletionForClass(asset) == GSPhotosCompletionUnavailable) {
         return;
+    }
     Method ac =
                class_getInstanceMethod(asset, NSSelectorFromString(GSPhotosAssetCompletion(asset))),
            lc = class_getInstanceMethod(
                live, NSSelectorFromString(@"didCompleteWithError:resultantMediaItem:"));
     if (!ac || !lc || strcmp(method_getTypeEncoding(ac), GSPhotosAssetCompletionABI(asset)) ||
-        strcmp(method_getTypeEncoding(lc), "v32@0:8@16@24"))
+        strcmp(method_getTypeEncoding(lc), "v32@0:8@16@24")) {
         return;
+    }
     GSLock = [NSObject new];
     GSCounts = [NSMutableDictionary dictionary];
+    GSTrace = [NSMutableArray array];
     GSReconciling = [NSCountedSet new];
     GSBindStart(asset);
     GSBindStart(live);

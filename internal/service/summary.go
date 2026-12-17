@@ -1,9 +1,14 @@
 package service
 
 import (
+	"context"
+	"errors"
 	"path/filepath"
 	"strings"
+	"time"
 )
+
+const maxRecentFailures = 50
 
 func diagnosticMediaType(resources []Resource) string {
 	if len(resources) == 2 && rawJPEGPair([]string{resources[0].Name, resources[1].Name}) {
@@ -51,6 +56,74 @@ func diagnosticFailure(code string) string {
 	}
 }
 
+// Strict fixed-enum classifier: never echoes raw error text, tokens, names or URLs.
+func classifyErrorDetail(err error) string {
+	if err == nil {
+		return "none"
+	}
+	if errors.Is(err, errRemoteComponentExists) {
+		return "remote_component_exists"
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "timeout"
+	}
+	if errors.Is(err, context.Canceled) {
+		return "canceled"
+	}
+	msg := strings.ToLower(err.Error())
+	switch {
+	case strings.Contains(msg, "429") || strings.Contains(msg, "too many requests") || strings.Contains(msg, "rate limit"):
+		return "http_429_rate_limit"
+	case strings.Contains(msg, "401") || strings.Contains(msg, "unauthenticated") || strings.Contains(msg, "unauthorized"):
+		return "http_401_unauthorized"
+	case strings.Contains(msg, "403") || strings.Contains(msg, "forbidden"):
+		return "http_403_forbidden"
+	case strings.Contains(msg, "500") || strings.Contains(msg, "502") || strings.Contains(msg, "503") || strings.Contains(msg, "504"):
+		return "http_5xx_server"
+	case strings.Contains(msg, "400") || strings.Contains(msg, "404") || strings.Contains(msg, "409") || strings.Contains(msg, "413"):
+		return "http_4xx_client"
+	case strings.Contains(msg, "authorization unavailable") || strings.Contains(msg, "authorize this"):
+		return "native_auth_missing"
+	case strings.Contains(msg, "media pairing failed"):
+		return "pairing_failed"
+	case strings.Contains(msg, "not a live photo pair"):
+		return "not_live_photo_pair"
+	case strings.Contains(msg, "remote duplicate check failed"):
+		return "remote_dup_check_failed"
+	case strings.Contains(msg, "timeout") || strings.Contains(msg, "timed out") || strings.Contains(msg, "deadline exceeded"):
+		return "timeout"
+	case strings.Contains(msg, "eof") || strings.Contains(msg, "connection reset") || strings.Contains(msg, "broken pipe") || strings.Contains(msg, "forcibly closed"):
+		return "eof_or_reset"
+	case strings.Contains(msg, "tls") || strings.Contains(msg, "certificate") || strings.Contains(msg, "handshake"):
+		return "tls_error"
+	case strings.Contains(msg, "no such host") || strings.Contains(msg, "lookup"):
+		return "dns_error"
+	default:
+		return "unclassified"
+	}
+}
+
+func (e *Engine) appendFailureRecord(j *Job, phase string, err error) {
+	if j == nil {
+		return
+	}
+	rec := FailureRecord{
+		Timestamp: time.Now().Unix(),
+		MediaType: diagnosticMediaType(j.Resources),
+		Quality:   j.Quality,
+		Phase:     phase,
+		Code:      diagnosticFailure(j.Error),
+		Detail:    classifyErrorDetail(err),
+		Attempts:  j.Attempts,
+	}
+	e.state.RecentFailures = append(e.state.RecentFailures, rec)
+	if len(e.state.RecentFailures) > maxRecentFailures {
+		trimmed := make([]FailureRecord, maxRecentFailures)
+		copy(trimmed, e.state.RecentFailures[len(e.state.RecentFailures)-maxRecentFailures:])
+		e.state.RecentFailures = trimmed
+	}
+}
+
 type mediaSummary struct {
 	States       map[string]int `json:"states"`
 	FailureCodes map[string]int `json:"failureCodes"`
@@ -85,6 +158,10 @@ func (e *Engine) uploadSummary() map[string]any {
 			entry.FailureCodes[diagnosticFailure(job.Error)]++
 		}
 	}
+	failures := e.state.RecentFailures
+	if failures == nil {
+		failures = []FailureRecord{}
+	}
 	conditions := map[string]bool{"online": e.online, "wifi": e.wifi, "charging": e.charging, "paused": e.state.Options.Paused}
-	return map[string]any{"completionRevision": e.state.CompletionRevision, "defaultQuality": e.state.Options.Quality, "profiles": modes, "mediaTypes": media, "conditions": conditions, "serverQualityVerified": false}
+	return map[string]any{"completionRevision": e.state.CompletionRevision, "defaultQuality": e.state.Options.Quality, "profiles": modes, "mediaTypes": media, "recentFailures": failures, "conditions": conditions, "serverQualityVerified": false}
 }

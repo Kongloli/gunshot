@@ -175,3 +175,26 @@ func TestSummaryIncludesEmptyProfilesAndMixedQualities(t *testing.T) {
 		t.Fatal("media and quality counts diverged")
 	}
 }
+
+func TestRecentFailuresClassificationAndPrivacy(t *testing.T) {
+	calls := 0
+	e := newEngine(t, func(_ context.Context, _ []string, _ string, _ string, _ func(Progress)) (string, error) {
+		calls++
+		if calls == 1 {
+			return "", errors.New("HTTP 429 Too Many Requests: secret-bearer-xyz")
+		}
+		return "", context.DeadlineExceeded
+	})
+	e.state.Options.Retries = 1
+	importTest(t, e, "original")
+	e.online, e.wifi = true, true
+	e.Tick()
+	waitIdle(t, e)
+	if len(e.state.RecentFailures) != 1 || e.state.RecentFailures[0].Detail != "http_429_rate_limit" {
+		t.Fatalf("unexpected first failure record: %+v", e.state.RecentFailures)
+	}
+	raw := e.HandleJSON([]byte(`{"op":"upload_summary"}`), "settings")
+	if strings.Contains(string(raw), "secret-bearer-xyz") || !strings.Contains(string(raw), "http_429_rate_limit") {
+		t.Fatalf("privacy or classification failed: %s", raw)
+	}
+}

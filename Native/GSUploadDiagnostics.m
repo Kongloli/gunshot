@@ -10,6 +10,7 @@ static BOOL GSInstalled;
 static NSObject *GSLock;
 static NSMutableArray *GSEvents, *GSBindings;
 static NSUInteger GSSequence;
+static NSString *const GSDiagnosticsEnabledKey = @"dev.tqmane.gunshot.uploadDiagnosticsEnabled";
 static void GSRecord(NSString *binding, id result, BOOL failed) {
     if (!atomic_load(&GSEnabled))
         return;
@@ -43,6 +44,14 @@ void GSSetUploadDiagnostics(BOOL enabled) {
             GSSequence = 0;
         }
         atomic_store(&GSEnabled, enabled);
+    }
+    [NSUserDefaults.standardUserDefaults setBool:enabled forKey:GSDiagnosticsEnabledKey];
+}
+void GSRestoreUploadDiagnosticsPreference(void) {
+    GSInstallUploadDiagnostics();
+    if ([NSUserDefaults.standardUserDefaults boolForKey:GSDiagnosticsEnabledKey] &&
+        !GSUploadDiagnosticsEnabled()) {
+        GSSetUploadDiagnostics(YES);
     }
 }
 NSDictionary *GSUploadDiagnosticsSnapshot(void) {

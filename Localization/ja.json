@@ -134,5 +134,16 @@
   "Upload all accessible photos and videos": "アクセス可能な写真・動画をまとめてアップロード",
   "Add %lu items to the queue? Originals are prepared one at a time. Keep the app open.": "%lu 件をキューに追加しますか？原本を1件ずつ準備します。アプリを開いたままにしてください。",
   "No accessible photos in this album. Check photo permissions.": "このアルバムにアクセス可能な写真がありません。写真のアクセス権を確認してください。",
-  "Developer": "開発者"
+  "Developer": "開発者",
+  "Cloud check skips photos already in Google Photos. Older photos before the cutoff date are not auto-uploaded; manual backup actions always upload through GoToHP.": "クラウド確認により Google フォトに既存の写真がスキップされます。指定日時より前の写真は自動アップロードされず、手動バックアップは常に GoToHP 経由で送信されます。",
+  "Check cloud before uploading": "アップロード前にクラウドを確認",
+  "Only back up photos taken after": "この日時以降に撮影した写真のみバックアップ",
+  "Skipped %lu · Queued %lu": "スキップ %lu · 補完待ち %lu",
+  "Check cloud fingerprint first · Upload missing items only": "クラウドの重複を先に確認 · 未保存のみ送信",
+  "All photos": "すべての写真",
+  "After %@": "%@ 以降",
+  "Persists across app restarts until turned off": "オフにするまでアプリ再起動後も維持されます",
+  "Choose date…": "日付を選択…",
+  "Save": "保存",
+  "From now on": "今この時点から"
 }

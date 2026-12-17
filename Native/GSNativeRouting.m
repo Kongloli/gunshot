@@ -12,11 +12,21 @@
 static BOOL GSInstalled;
 static NSString *const GSEnabledKey = @"dev.tqmane.gunshot.routeManualBackup";
 static NSString *const GSAccountKey = @"dev.tqmane.gunshot.routeAccount";
+static NSString *const GSProbeFirstKey = @"dev.tqmane.gunshot.routeProbeFirst";
+static NSString *const GSProbeFirstInitKey = @"dev.tqmane.gunshot.routeProbeFirstInitialized";
+static NSString *const GSCutoffKey = @"dev.tqmane.gunshot.routeCutoff";
+static NSString *const GSUploadedKey = @"dev.tqmane.gunshot.uploadedUnmatched";
+static const NSUInteger GSTrackedAssetLimit = 5000;
+static const NSUInteger GSManualAssetLimit = 1000;
+
 static void (*GSBackupOriginal)(id, SEL, id);
 static void (*GSGridBackupOriginal)(id, SEL, id);
 static dispatch_queue_t GSImportQueue;
 static NSObject *GSImportLock;
 static NSMutableDictionary *GSImportStatus;
+static NSMutableOrderedSet<NSString *> *GSNeedsGoUpload;
+static NSMutableOrderedSet<NSString *> *GSManualBackupIDs;
+
 static void GSInitializeImport(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
@@ -24,6 +34,8 @@ static void GSInitializeImport(void) {
             dispatch_queue_create("dev.tqmane.gunshot.native-import", DISPATCH_QUEUE_SERIAL);
         GSImportLock = [NSObject new];
         GSImportStatus = [@{@"actions" : @0, @"queued" : @0, @"failed" : @0} mutableCopy];
+        GSNeedsGoUpload = [NSMutableOrderedSet orderedSet];
+        GSManualBackupIDs = [NSMutableOrderedSet orderedSet];
     });
 }
 static void GSImportResult(NSString *error, NSUInteger queued) {
@@ -33,8 +45,9 @@ static void GSImportResult(NSString *error, NSUInteger queued) {
         if (error) {
             GSImportStatus[@"failed"] = @([GSImportStatus[@"failed"] unsignedIntegerValue] + 1);
             GSImportStatus[@"lastError"] = error;
-        } else
+        } else {
             [GSImportStatus removeObjectForKey:@"lastError"];
+        }
     }
 }
 NSDictionary *GSNativeRoutingSnapshot(void) {
@@ -63,6 +76,178 @@ void GSSetNativeRouting(BOOL enabled, NSString *account) {
     [NSUserDefaults.standardUserDefaults setObject:account ?: @"" forKey:GSAccountKey];
     [NSUserDefaults.standardUserDefaults setBool:enabled && GSNativeRoutingAvailable()
                                           forKey:GSEnabledKey];
+    if (!enabled) {
+        GSClearNeedsGoUpload();
+    }
+}
+void GSEnsureNativeRoutingDefaults(void) {
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    if (![defaults boolForKey:GSProbeFirstInitKey]) {
+        [defaults setBool:YES forKey:GSProbeFirstInitKey];
+        [defaults setBool:YES forKey:GSProbeFirstKey];
+    }
+}
+BOOL GSNativeRoutingProbeFirstEnabled(void) {
+    return [NSUserDefaults.standardUserDefaults boolForKey:GSProbeFirstKey];
+}
+void GSSetNativeRoutingProbeFirst(BOOL enabled) {
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    [defaults setBool:YES forKey:GSProbeFirstInitKey];
+    [defaults setBool:enabled forKey:GSProbeFirstKey];
+    GSClearNeedsGoUpload();
+}
+NSDate *GSNativeRoutingCutoff(void) {
+    id value = [NSUserDefaults.standardUserDefaults objectForKey:GSCutoffKey];
+    return [value isKindOfClass:NSDate.class] ? value : nil;
+}
+void GSSetNativeRoutingCutoff(NSDate *cutoff) {
+    if (cutoff) {
+        [NSUserDefaults.standardUserDefaults setObject:cutoff forKey:GSCutoffKey];
+    } else {
+        [NSUserDefaults.standardUserDefaults removeObjectForKey:GSCutoffKey];
+    }
+    GSClearUploadedUnmatched();
+    GSClearNeedsGoUpload();
+}
+// Assets without a creation date are never skipped, so nothing is silently dropped.
+BOOL GSNativeRoutingSkipsAsset(PHAsset *asset) {
+    NSDate *cutoff = GSNativeRoutingCutoff();
+    NSDate *created = [asset isKindOfClass:PHAsset.class] ? asset.creationDate : nil;
+    return cutoff && created && [created compare:cutoff] == NSOrderedAscending;
+}
+BOOL GSNativeRoutingUploadedUnmatched(NSString *localID) {
+    if (!localID.length) {
+        return NO;
+    }
+    GSInitializeImport();
+    @synchronized(GSImportLock) {
+        NSArray *ids = [NSUserDefaults.standardUserDefaults stringArrayForKey:GSUploadedKey];
+        return [ids containsObject:localID];
+    }
+}
+void GSRememberUploadedUnmatched(NSString *localID) {
+    if (!localID.length) {
+        return;
+    }
+    GSInitializeImport();
+    @synchronized(GSImportLock) {
+        NSMutableArray *ids =
+            [[NSUserDefaults.standardUserDefaults stringArrayForKey:GSUploadedKey] mutableCopy]
+                ?: [NSMutableArray array];
+        if ([ids containsObject:localID]) {
+            return;
+        }
+        [ids addObject:localID];
+        if (ids.count > GSTrackedAssetLimit) {
+            [ids removeObjectsInRange:NSMakeRange(0, ids.count - GSTrackedAssetLimit)];
+        }
+        [NSUserDefaults.standardUserDefaults setObject:ids forKey:GSUploadedKey];
+    }
+}
+void GSClearUploadedUnmatched(void) {
+    GSInitializeImport();
+    @synchronized(GSImportLock) {
+        [NSUserDefaults.standardUserDefaults removeObjectForKey:GSUploadedKey];
+    }
+}
+NSUInteger GSNativeRoutingUploadedUnmatchedCount(void) {
+    GSInitializeImport();
+    @synchronized(GSImportLock) {
+        return [NSUserDefaults.standardUserDefaults stringArrayForKey:GSUploadedKey].count;
+    }
+}
+BOOL GSConsumeNeedsGoUpload(NSString *localID) {
+    if (!localID.length) {
+        return NO;
+    }
+    GSInitializeImport();
+    @synchronized(GSImportLock) {
+        if (![GSNeedsGoUpload containsObject:localID]) {
+            return NO;
+        }
+        [GSNeedsGoUpload removeObject:localID];
+        return YES;
+    }
+}
+void GSMarkNeedsGoUpload(NSString *localID) {
+    if (!localID.length) {
+        return;
+    }
+    GSInitializeImport();
+    @synchronized(GSImportLock) {
+        if ([GSNeedsGoUpload containsObject:localID]) {
+            [GSNeedsGoUpload removeObject:localID];
+        }
+        [GSNeedsGoUpload addObject:localID];
+        while (GSNeedsGoUpload.count > GSTrackedAssetLimit) {
+            [GSNeedsGoUpload removeObjectAtIndex:0];
+        }
+    }
+}
+void GSClearNeedsGoUpload(void) {
+    GSInitializeImport();
+    @synchronized(GSImportLock) {
+        [GSNeedsGoUpload removeAllObjects];
+    }
+}
+NSUInteger GSNeedsGoUploadCount(void) {
+    GSInitializeImport();
+    @synchronized(GSImportLock) {
+        return GSNeedsGoUpload.count;
+    }
+}
+static void GSRecordManualAssets(id localAssets) {
+    if (![localAssets isKindOfClass:NSArray.class] && ![localAssets isKindOfClass:NSSet.class]) {
+        return;
+    }
+    GSInitializeImport();
+    @synchronized(GSImportLock) {
+        NSMutableArray *unmatched =
+            [[NSUserDefaults.standardUserDefaults stringArrayForKey:GSUploadedKey] mutableCopy];
+        BOOL unmatchedChanged = NO;
+        for (id item in localAssets) {
+            PHAsset *asset = nil;
+            if ([item isKindOfClass:PHAsset.class]) {
+                asset = item;
+            } else if ([item isKindOfClass:NSClassFromString(@"PHSLocalAsset")]) {
+                if (((BOOL(*)(id, SEL))objc_msgSend)(item, NSSelectorFromString(@"isLocked"))) {
+                    continue;
+                }
+                asset = ((id(*)(id, SEL))objc_msgSend)(item, NSSelectorFromString(@"phAsset"));
+            }
+            NSString *localID = [asset isKindOfClass:PHAsset.class] ? asset.localIdentifier : nil;
+            if (!localID.length) {
+                continue;
+            }
+            if ([GSManualBackupIDs containsObject:localID]) {
+                [GSManualBackupIDs removeObject:localID];
+            }
+            [GSManualBackupIDs addObject:localID];
+            while (GSManualBackupIDs.count > GSManualAssetLimit) {
+                [GSManualBackupIDs removeObjectAtIndex:0];
+            }
+            if (unmatched && [unmatched containsObject:localID]) {
+                [unmatched removeObject:localID];
+                unmatchedChanged = YES;
+            }
+        }
+        if (unmatchedChanged) {
+            [NSUserDefaults.standardUserDefaults setObject:unmatched forKey:GSUploadedKey];
+        }
+    }
+}
+BOOL GSConsumeManualBackupAsset(NSString *localID) {
+    if (!localID.length) {
+        return NO;
+    }
+    GSInitializeImport();
+    @synchronized(GSImportLock) {
+        if (![GSManualBackupIDs containsObject:localID]) {
+            return NO;
+        }
+        [GSManualBackupIDs removeObject:localID];
+        return YES;
+    }
 }
 // Called on the import worker, including after potentially slow iCloud export.
 static BOOL GSImportAuthorized(NSString *account, NSString *identity) {
@@ -77,12 +262,12 @@ static void GSRoute(id localAssets) {
     NSMutableArray *assets = [NSMutableArray array];
     BOOL valid =
         [localAssets isKindOfClass:NSArray.class] || [localAssets isKindOfClass:NSSet.class];
-    if (valid)
+    if (valid) {
         for (id local in localAssets) {
             PHAsset *asset = nil;
-            if ([local isKindOfClass:PHAsset.class])
+            if ([local isKindOfClass:PHAsset.class]) {
                 asset = local;
-            else if ([local isKindOfClass:NSClassFromString(@"PHSLocalAsset")]) {
+            } else if ([local isKindOfClass:NSClassFromString(@"PHSLocalAsset")]) {
                 if (((BOOL(*)(id, SEL))objc_msgSend)(local, NSSelectorFromString(@"isLocked"))) {
                     valid = NO;
                     break;
@@ -95,6 +280,7 @@ static void GSRoute(id localAssets) {
             }
             [assets addObject:asset];
         }
+    }
     // Import silently; report failures in settings without native fallback.
     GSInitializeImport();
     @synchronized(GSImportLock) {
@@ -126,8 +312,9 @@ static void GSRoute(id localAssets) {
                 NSUInteger queued = 0;
                 for (PHAsset *asset in selection) {
                     @autoreleasepool {
-                        if (error || !options)
+                        if (error || !options) {
                             break;
+                        }
                         if (!GSImportAuthorized(account, identity)) {
                             error = [NSError errorWithDomain:@"GoToHP.Import" code:1 userInfo:nil];
                             break;
@@ -151,10 +338,11 @@ static void GSRoute(id localAssets) {
                                             : nil;
                         [NSFileManager.defaultManager removeItemAtURL:dir error:nil];
                         if (!job) {
-                            if (!error)
+                            if (!error) {
                                 error = [NSError errorWithDomain:@"GoToHP.Import"
                                                             code:2
                                                         userInfo:nil];
+                            }
                             break;
                         }
                         queued++;
@@ -176,6 +364,7 @@ static void GSBackup(id object, SEL selector, id assets) {
     }
     // Preserve the native scheduler; the shared request hook handles the transfer.
     if (GSBackupRequestsAvailable()) {
+        GSRecordManualAssets(assets);
         GSBackupOriginal(object, selector, assets);
         return;
     }
@@ -187,6 +376,7 @@ static void GSGridBackup(id object, SEL selector, id assets) {
         return;
     }
     if (GSBackupRequestsAvailable()) {
+        GSRecordManualAssets(assets);
         GSGridBackupOriginal(object, selector, assets);
         return;
     }
@@ -195,8 +385,9 @@ static void GSGridBackup(id object, SEL selector, id assets) {
 void GSInstallNativeRouting(void) {
     GSInstallBackupRequests();
     // Called on the main thread when installing the app's GoToHP launcher.
-    if (GSInstalled || !GSIsGooglePhotos() || !GSPhotosHostSupported())
+    if (GSInstalled || !GSIsGooglePhotos() || !GSPhotosHostSupported()) {
         return;
+    }
     Class behavior = NSClassFromString(@"PHSBackupActionBehaviorImpl");
     Class grid = NSClassFromString(@"PHSActionsGridModel");
     Class local = NSClassFromString(@"PHSLocalAsset");
@@ -208,8 +399,9 @@ void GSInstallNativeRouting(void) {
     if (!a || !b || !asset || !locked || strcmp(method_getTypeEncoding(a), "v24@0:8@16") ||
         strcmp(method_getTypeEncoding(b), "v24@0:8@16") ||
         strcmp(method_getTypeEncoding(asset), "@16@0:8") ||
-        strcmp(method_getTypeEncoding(locked), "B16@0:8"))
+        strcmp(method_getTypeEncoding(locked), "B16@0:8")) {
         return;
+    }
     GSBackupOriginal = (void *)method_setImplementation(a, (IMP)GSBackup);
     GSGridBackupOriginal = (void *)method_setImplementation(b, (IMP)GSGridBackup);
     GSInstalled = YES;

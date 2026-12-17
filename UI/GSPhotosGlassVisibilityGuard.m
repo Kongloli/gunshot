@@ -389,6 +389,8 @@ static void GSInstallVisibilityGuard(void) {
 
 __attribute__((constructor)) static void GSLoadPhotosGlassVisibilityGuard(void) {
     @autoreleasepool {
+        if (![NSUserDefaults.standardUserDefaults boolForKey:@"GSPhotosBottomBarLiquidGlass"])
+            return;
         if (![NSBundle.mainBundle.bundleIdentifier isEqualToString:@"com.google.Photos"] &&
             ![[NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleExecutable"]
                 isEqual:@"GooglePhotos"])

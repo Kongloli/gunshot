@@ -82,6 +82,8 @@ func (e *Engine) execute(ctx context.Context, snapshot Job, paths []string) {
 	if j == nil {
 		return
 	}
+	failedPhase := j.State
+	recordFailure := false
 	switch {
 	case err == nil && key != "":
 		e.state.CompletionRevision++
@@ -92,9 +94,11 @@ func (e *Engine) execute(ctx context.Context, snapshot Job, paths []string) {
 	case errors.Is(err, errRemoteComponentExists):
 		j.State = "failed"
 		j.Error = "remote_live_photo_component_exists"
+		recordFailure = true
 	case j.State == "committing":
 		j.State = "failed"
 		j.Error = "commit_outcome_unknown"
+		recordFailure = true
 	case j.CancelRequested:
 		j.State = "cancelled"
 		j.Error = ""
@@ -116,9 +120,14 @@ func (e *Engine) execute(ctx context.Context, snapshot Job, paths []string) {
 		j.State = "pending"
 		j.Error = "upload_failed_retrying"
 		j.Next = time.Now().Add(time.Second * time.Duration(1<<min(j.Attempts, 10))).Unix()
+		recordFailure = true
 	default:
 		j.State = "failed"
 		j.Error = "upload_failed_check_account_and_network"
+		recordFailure = true
+	}
+	if recordFailure {
+		e.appendFailureRecord(j, failedPhase, err)
 	}
 	if e.save() == nil && (j.State == "completed" || j.State == "cancelled") {
 		_ = os.RemoveAll(e.jobDir(j.ID))

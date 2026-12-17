@@ -4,7 +4,10 @@ include $(THEOS)/makefiles/common.mk
 include ../sources.mk
 LIBRARY_NAME = GunshotJailed
 GunshotJailed_FILES = Hooks.m EmbeddedService.m SideloadKeychain.m SideloadIdentity.m $(addprefix ../,$(filter-out Native/GSNativeRelay.m,$(GUNSHOT_HOST_FILES)))
-GunshotJailed_CFLAGS = -fobjc-arc -DGS_JAILED=1 -I../Shared -I../.build
+GS_PKG_VER := $(shell awk '/^Version:/{print $$2}' ../control)
+GS_GIT_SHA := $(shell git rev-parse --short=7 HEAD 2>/dev/null || echo local)
+GS_BLD_DATE := $(shell TZ=Asia/Shanghai date +%Y-%m-%d 2>/dev/null || date -u +%Y-%m-%d)
+GunshotJailed_CFLAGS = -fobjc-arc -DGS_JAILED=1 -I../Shared -I../.build -DGS_PACKAGE_VERSION=\"$(GS_PKG_VER)\" -DGS_BUILD_COMMIT=\"$(GS_GIT_SHA)\" -DGS_BUILD_DATE=\"$(GS_BLD_DATE)\"
 GunshotJailed_FRAMEWORKS = UIKit Foundation CoreGraphics Photos PhotosUI Network Security CoreFoundation LocalAuthentication UniformTypeIdentifiers
 GunshotJailed_LIBRARIES = resolv
 GunshotJailed_LDFLAGS = $(THEOS_PROJECT_DIR)/../.build/libgotohp.a -Wl,-install_name,@rpath/GunshotJailed.dylib

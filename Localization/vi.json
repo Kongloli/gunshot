@@ -134,5 +134,16 @@
   "Upload all accessible photos and videos": "Tải lên tất cả ảnh và video có thể truy cập",
   "Add %lu items to the queue? Originals are prepared one at a time. Keep the app open.": "Thêm %lu mục vào hàng đợi? Các bản gốc được chuẩn bị lần lượt. Hãy giữ ứng dụng mở.",
   "No accessible photos in this album. Check photo permissions.": "Không có ảnh nào có thể truy cập trong album này. Kiểm tra quyền đối với ảnh.",
-  "Developer": "Nhà phát triển"
+  "Developer": "Nhà phát triển",
+  "Cloud check skips photos already in Google Photos. Older photos before the cutoff date are not auto-uploaded; manual backup actions always upload through GoToHP.": "Kiểm tra đám mây sẽ bỏ qua ảnh đã có trên Google Photos. Ảnh cũ trước ngày giới hạn không tự tải lên; sao lưu thủ công luôn gửi qua GoToHP.",
+  "Check cloud before uploading": "Kiểm tra đám mây trước khi tải lên",
+  "Only back up photos taken after": "Chỉ sao lưu ảnh chụp sau thời điểm",
+  "Skipped %lu · Queued %lu": "Đã bỏ qua %lu · Chờ tải %lu",
+  "Check cloud fingerprint first · Upload missing items only": "Đối chiếu đám mây trước · Chỉ tải mục còn thiếu",
+  "All photos": "Tất cả ảnh",
+  "After %@": "Sau %@",
+  "Persists across app restarts until turned off": "Giữ nguyên sau khi khởi động lại ứng dụng cho đến khi tắt",
+  "Choose date…": "Chọn ngày…",
+  "Save": "Lưu",
+  "From now on": "Từ bây giờ"
 }

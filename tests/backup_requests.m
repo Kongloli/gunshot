@@ -728,6 +728,53 @@ int main(void) {
         CheckProgress();
         CheckBackground();
         CheckOverlappingReconciliation();
+
+        // Probe-first skips cloud-matched items without exporting, queues confirmed misses on
+        // retry, ignores pure lookup errors, and respects cutoff + manual bypass.
+        GSSetNativeRoutingProbeFirst(YES);
+        assert(GSNativeRoutingProbeFirstEnabled());
+        NSUInteger probeBefore = queued;
+        remoteMatch = YES;
+        GMUAssetUploadRequest *probeHit =
+            Request(GMUAssetUploadRequest.class, primaryAccount.accountID);
+        [probeHit start];
+        assert(queued == probeBefore && nativePayload == 0);
+        assert([GSBackupRequestsSnapshot()[@"probeCloudMatched"] integerValue] == 1);
+
+        remoteMatch = NO;
+        GMUAssetUploadRequest *probeMiss =
+            Request(GMUAssetUploadRequest.class, primaryAccount.accountID);
+        [probeMiss start];
+        assert(queued == probeBefore && nativePayload == 0 && GSNeedsGoUploadCount() == 1);
+        remoteMatch = YES;
+        GMUAssetUploadRequest *probeRetry =
+            Request(GMUAssetUploadRequest.class, primaryAccount.accountID);
+        probeRetry.asset = probeMiss.asset;
+        finished = successes + failures;
+        [probeRetry start];
+        Drain(finished + 1);
+        assert(queued == probeBefore + 1 && GSNeedsGoUploadCount() == 0 && nativePayload == 0);
+
+        backgroundFingerprintError = YES;
+        GMUBackgroundAssetUploadRequest *probeNetErr =
+            Request(GMUBackgroundAssetUploadRequest.class, primaryAccount.accountID);
+        [probeNetErr start];
+        assert(GSNeedsGoUploadCount() == 0 &&
+               [GSBackupRequestsSnapshot()[@"probeError"] integerValue] == 1);
+        backgroundFingerprintError = NO;
+
+        NSDate *cutoff = [NSDate dateWithTimeIntervalSince1970:1700000000];
+        GSSetNativeRoutingCutoff(cutoff);
+        GMUAssetUploadRequest *oldItem =
+            Request(GMUAssetUploadRequest.class, primaryAccount.accountID);
+        oldItem.asset.creationDate = [NSDate dateWithTimeIntervalSince1970:1600000000];
+        [oldItem start];
+        assert(queued == probeBefore + 1 &&
+               [GSBackupRequestsSnapshot()[@"skippedBeforeCutoff"] integerValue] == 1);
+
+        GSSetNativeRoutingCutoff(nil);
+        GSSetNativeRoutingProbeFirst(NO);
+
         NSLog(@"PASS native manual UI through Go and native completion, automatic request handoff, "
               @"background video and live-upload proxying, original resources, account binding, "
               @"duplicate start, cancellation and native fallback blocking");

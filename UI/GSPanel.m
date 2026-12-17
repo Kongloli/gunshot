@@ -1,4 +1,5 @@
 #import "../Shared/GSLocalization.h"
+#import "../Shared/GSVersion.h"
 #import "GSPanel.h"
 #import "GSPhotosGlass.h"
 #import "GSDeveloperLinks.h"
@@ -57,14 +58,15 @@
 @property (nonatomic, copy) NSString *statusText;
 @property (nonatomic, copy) NSString *statusLanguage;
 @property (nonatomic, copy) NSString *tableLanguage;
+@property (nonatomic, copy) NSDictionary *routingSnapshot;
 @property (nonatomic, strong) NSIndexPath *sheetSourcePath;
 @end
 @implementation GSPanel
 - (void)viewDidLoad {
     [super viewDidLoad];
-    GSInstallPhotosGlass();
+    GSEnsureNativeRoutingDefaults();
     GSInstallNativeRouting();
-    GSInstallUploadDiagnostics();
+    GSRestoreUploadDiagnosticsPreference();
     GSInstallUnlimitedStorage();
     self.title = @"GoToHP";
     self.jobs = @[];
@@ -271,8 +273,16 @@
                 [self message:error.localizedDescription];
                 return;
             }
+            NSDictionary *routing = GSBackupRequestsSnapshot();
+            BOOL routingChanged =
+                ![self.routingSnapshot[@"probeCloudMatched"] isEqual:routing[@"probeCloudMatched"]] ||
+                ![self.routingSnapshot[@"probeMissingQueued"]
+                    isEqual:routing[@"probeMissingQueued"]] ||
+                ![self.routingSnapshot[@"skippedBeforeCutoff"]
+                    isEqual:routing[@"skippedBeforeCutoff"]];
+            self.routingSnapshot = routing;
             BOOL changed = ![self.accounts isEqual:accounts] || ![self.options isEqual:options] ||
-                           ![self.jobs isEqual:jobs];
+                           ![self.jobs isEqual:jobs] || routingChanged;
             NSString *previousStatus = self.statusText, *previousLanguage = self.statusLanguage;
             self.accounts = accounts;
             self.options = [options mutableCopy];
@@ -350,8 +360,12 @@
     if (GSIsGooglePhotos())
         [groups addObject:@{
             @"title" : GSL(@"Google Photos integration"),
-            @"rows" : @[ @10 ],
-            @"footer" : GS_BACKUP_HELP
+            @"rows" : @[ @10, @20, @21 ],
+            @"footer" : [NSString
+                stringWithFormat:@"%@\n%@", GS_BACKUP_HELP,
+                                 GSL(@"Cloud check skips photos already in Google Photos. Older "
+                                     @"photos before the cutoff date are not auto-uploaded; manual "
+                                     @"backup actions always upload through GoToHP.")]
         }];
     [groups addObject:@{@"title" : GSL(@"Queue management"), @"rows" : @[ @8, @9 ]}];
     if (GSIsGooglePhotos())
@@ -362,7 +376,7 @@
         }];
     [groups addObject:@{
         @"title" : GSL(@"Appearance"),
-        @"rows" : GSIsGooglePhotos() ? @[ @15, @16, @19 ] : @[ @15 ],
+        @"rows" : GSIsGooglePhotos() ? @[ @15, @16 ] : @[ @15 ],
         @"footer" : GSIsGooglePhotos()
             ? GSL(@"Reopen the profile menu to apply changes. Unlimited storage affects only the "
                   @"display; account limits and upload quality stay unchanged.")
@@ -410,27 +424,41 @@
             stringWithFormat:GSL(@"Upload history (%lu)"), (unsigned long)self.jobs.count];
     return self.controlSections[section - 1][@"title"];
 }
+- (NSString *)versionFooterText {
+    NSString *host =
+        [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"];
+    if (GSIsGooglePhotos() && [host isKindOfClass:NSString.class] && host.length) {
+        return [NSString stringWithFormat:@"GoToHP %@ · Google Photos %@", GSPluginVersionString(),
+                                          host];
+    }
+    return [NSString stringWithFormat:@"GoToHP %@", GSPluginVersionString()];
+}
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
-    if (section == 0 || section >= self.queueSection)
+    NSInteger lastSection = self.queueSection + (self.settingsMode ? 1 : 0);
+    if (section == lastSection) {
+        return [self versionFooterText];
+    }
+    if (section == 0 || section >= self.queueSection) {
         return nil;
+    }
     return self.controlSections[section - 1][@"footer"];
 }
 - (BOOL)switchValueForControl:(NSInteger)control {
     if (control == 10)
         return GSNativeRoutingEnabled();
+    if (control == 20)
+        return GSNativeRoutingProbeFirstEnabled();
     if (control == 11)
         return GSUploadDiagnosticsEnabled();
     if (control == 16)
         return GSUnlimitedStorageEnabled();
-    if (control == 19)
-        return GSPhotosGlassEnabled();
     return [self.options[@[ @"wifiOnly", @"chargingOnly", @"paused" ][control - 3]] boolValue];
 }
 - (void)controlSwitchChanged:(UISwitch *)toggle {
     NSInteger control = toggle.tag;
     BOOL desired = toggle.on;
-    if (control == 19) {
-        GSSetPhotosGlass(desired);
+    if (control == 20) {
+        GSSetNativeRoutingProbeFirst(desired);
         [self reloadTablePreservingPosition];
         return;
     }
@@ -524,7 +552,9 @@
             GSL(@"Show unlimited storage"),
             GSL(@"Choose album"),
             GSL(@"Stop preparing"),
-            @"Google Photos · Liquid Glass"
+            @"",
+            GSL(@"Check cloud before uploading"),
+            GSL(@"Only back up photos taken after")
         ];
         NSArray *icons = @[
             @"photo",
@@ -546,7 +576,9 @@
             @"cloud",
             @"rectangle.stack",
             @"stop.circle",
-            @"rectangle.bottomhalf.inset.filled"
+            @"rectangle.bottomhalf.inset.filled",
+            @"icloud.and.arrow.down",
+            @"calendar"
         ];
         cell.textLabel.text = titles[control];
         cell.imageView.image = [UIImage systemImageNamed:icons[control]];
@@ -588,7 +620,7 @@
         if (control == 7)
             cell.textLabel.textColor = UIColor.systemRedColor;
         if ((control >= 3 && control <= 5) || control == 10 || control == 11 || control == 16 ||
-            control == 19) {
+            control == 20) {
             UISwitch *toggle = (UISwitch *)cell.accessoryView;
             if (!toggle) {
                 toggle = [UISwitch new];
@@ -602,22 +634,49 @@
             toggle.tag = control;
             toggle.accessibilityLabel = titles[control];
             toggle.onTintColor = tableView.tintColor;
-            toggle.enabled = control == 19 ? GSPhotosGlassAvailable()
-                             : control == 16
-                                 ? GSUnlimitedStorageAvailable()
-                                 : !self.busy && (control == 10   ? GSNativeRoutingAvailable()
-                                                  : control == 11 ? GSUploadDiagnosticsAvailable()
-                                                                  : self.options != nil);
+            toggle.enabled =
+                control == 16
+                    ? GSUnlimitedStorageAvailable()
+                    : !self.busy && ((control == 10 || control == 20) ? GSNativeRoutingAvailable()
+                                     : control == 11 ? GSUploadDiagnosticsAvailable()
+                                                     : self.options != nil);
             cell.selectionStyle = UITableViewCellSelectionStyleNone;
         }
-        if (control == 19) {
-            NSDictionary *glass = GSPhotosGlassSnapshot();
+        if (control == 20) {
+            NSDictionary *snap = GSBackupRequestsSnapshot();
+            NSUInteger matched = [snap[@"probeCloudMatched"] unsignedIntegerValue];
+            NSUInteger missing = [snap[@"probeMissingQueued"] unsignedIntegerValue];
+            if (!GSNativeRoutingAvailable()) {
+                cell.detailTextLabel.text = GSL(@"Unavailable in this version");
+            } else if (matched > 0 || missing > 0) {
+                cell.detailTextLabel.text = [NSString
+                    stringWithFormat:GSL(@"Skipped %lu · Queued %lu"), (unsigned long)matched,
+                                     (unsigned long)missing];
+            } else {
+                cell.detailTextLabel.text =
+                    GSL(@"Check cloud fingerprint first · Upload missing items only");
+            }
+        }
+        if (control == 21) {
+            NSDate *cutoff = GSNativeRoutingCutoff();
+            if (!cutoff) {
+                cell.detailTextLabel.text = GSL(@"All photos");
+            } else {
+                NSDateFormatter *fmt = [NSDateFormatter new];
+                fmt.calendar = [NSCalendar calendarWithIdentifier:NSCalendarIdentifierGregorian];
+                fmt.timeZone = NSTimeZone.localTimeZone;
+                fmt.dateFormat = @"yyyy-MM-dd HH:mm";
+                NSDate *dayStart = [NSCalendar.currentCalendar startOfDayForDate:cutoff];
+                if (dayStart && fabs([cutoff timeIntervalSinceDate:dayStart]) < 1.0) {
+                    fmt.dateFormat = @"yyyy-MM-dd";
+                }
+                cell.detailTextLabel.text =
+                    [NSString stringWithFormat:GSL(@"After %@"), [fmt stringFromDate:cutoff]];
+            }
+        }
+        if (control == 11) {
             cell.detailTextLabel.text =
-                !GSPhotosGlassAvailable() ? GSL(@"Unavailable in this version")
-                : [glass[@"restartRequired"] boolValue]
-                    ? GSL(@"Restart Google Photos to apply the Liquid Glass change.")
-                    : GSL(@"Liquid Glass for the bottom bar and search button. Requires iOS 26 or "
-                          @"later.");
+                GSL(@"Persists across app restarts until turned off");
         }
         if (control == 16 && !GSUnlimitedStorageAvailable())
             cell.detailTextLabel.text = GSL(@"Unavailable in this version");
@@ -868,6 +927,7 @@
 }
 - (void)exportUploadDiagnostics {
     NSMutableDictionary *snapshot = [GSUploadDiagnosticsSnapshot() mutableCopy];
+    snapshot[@"pluginVersion"] = GSPluginVersionString();
     snapshot[@"manualRouting"] = GSNativeRoutingSnapshot();
     snapshot[@"batchImport"] = GSBatchImportSnapshot();
     snapshot[@"unlimitedStorage"] = GSUnlimitedStorageSnapshot();
@@ -935,6 +995,7 @@
     [a addAction:[UIAlertAction actionWithTitle:GSL(@"Enable")
                                           style:UIAlertActionStyleDefault
                                         handler:^(UIAlertAction *action) {
+                                            GSEnsureNativeRoutingDefaults();
                                             GSSetNativeRouting(YES, account);
                                             [self reloadTablePreservingPosition];
                                         }]];
@@ -963,6 +1024,87 @@
                                         handler:nil]];
     [self sheet:a];
 }
+- (void)presentCutoffDatePicker {
+    UIViewController *controller = [UIViewController new];
+    controller.title = GSL(@"Choose date…");
+    controller.view.backgroundColor = UIColor.systemGroupedBackgroundColor;
+    UIDatePicker *picker = [UIDatePicker new];
+    picker.datePickerMode = UIDatePickerModeDate;
+    if (@available(iOS 14.0, *)) {
+        picker.preferredDatePickerStyle = UIDatePickerStyleInline;
+    }
+    picker.timeZone = NSTimeZone.localTimeZone;
+    picker.maximumDate = NSDate.date;
+    picker.date = GSNativeRoutingCutoff() ?: NSDate.date;
+    picker.translatesAutoresizingMaskIntoConstraints = NO;
+    [controller.view addSubview:picker];
+    UILayoutGuide *guide = controller.view.safeAreaLayoutGuide;
+    [NSLayoutConstraint activateConstraints:@[
+        [picker.topAnchor constraintEqualToAnchor:guide.topAnchor constant:16],
+        [picker.leadingAnchor constraintEqualToAnchor:guide.leadingAnchor constant:16],
+        [picker.trailingAnchor constraintEqualToAnchor:guide.trailingAnchor constant:-16]
+    ]];
+    UINavigationController *navigation =
+        [[UINavigationController alloc] initWithRootViewController:controller];
+    navigation.modalPresentationStyle = UIModalPresentationPageSheet;
+    __weak UINavigationController *weakNavigation = navigation;
+    __weak UIDatePicker *weakPicker = picker;
+    __weak GSPanel *weakSelf = self;
+    controller.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc]
+        initWithPrimaryAction:[UIAction actionWithTitle:GSL(@"Cancel")
+                                                  image:nil
+                                             identifier:nil
+                                                handler:^(UIAction *action) {
+                                                    [weakNavigation
+                                                        dismissViewControllerAnimated:YES
+                                                                           completion:nil];
+                                                }]];
+    controller.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc]
+        initWithPrimaryAction:
+            [UIAction actionWithTitle:GSL(@"Save")
+                                image:nil
+                           identifier:nil
+                              handler:^(UIAction *action) {
+                                  if (weakPicker) {
+                                      NSDate *day = [NSCalendar.currentCalendar
+                                          startOfDayForDate:weakPicker.date];
+                                      GSSetNativeRoutingCutoff(day ?: weakPicker.date);
+                                  }
+                                  [weakNavigation
+                                      dismissViewControllerAnimated:YES
+                                                         completion:^{
+                                                             [weakSelf reloadTablePreservingPosition];
+                                                         }];
+                              }]];
+    [self presentViewController:navigation animated:YES completion:nil];
+}
+- (void)chooseRoutingCutoff {
+    UIAlertController *sheet =
+        [UIAlertController alertControllerWithTitle:GSL(@"Only back up photos taken after")
+                                            message:nil
+                                     preferredStyle:UIAlertControllerStyleActionSheet];
+    [sheet addAction:[UIAlertAction actionWithTitle:GSL(@"All photos")
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction *action) {
+                                                GSSetNativeRoutingCutoff(nil);
+                                                [self reloadTablePreservingPosition];
+                                            }]];
+    [sheet addAction:[UIAlertAction actionWithTitle:GSL(@"From now on")
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction *action) {
+                                                GSSetNativeRoutingCutoff(NSDate.date);
+                                                [self reloadTablePreservingPosition];
+                                            }]];
+    [sheet addAction:[UIAlertAction actionWithTitle:GSL(@"Choose date…")
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction *action) {
+                                                [self presentCutoffDatePicker];
+                                            }]];
+    [sheet addAction:[UIAlertAction actionWithTitle:GSL(@"Cancel")
+                                              style:UIAlertActionStyleCancel
+                                            handler:nil]];
+    [self sheet:sheet];
+}
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)path {
     [tableView deselectRowAtIndexPath:path animated:YES];
     if (self.settingsMode && path.section == self.queueSection + 1) {
@@ -975,7 +1117,7 @@
         [self exportUploadDiagnostics];
         return;
     }
-    if (control == 16 || control == 19)
+    if (control == 16 || control == 20)
         return;
     if (control == 18) {
         GSStopBatchImport(NO);
@@ -984,6 +1126,10 @@
     if (self.busy)
         return;
     if (control >= 0) {
+        if (control == 21) {
+            [self chooseRoutingCutoff];
+            return;
+        }
         if (control == 15) {
             [self chooseLanguage];
             return;
@@ -1017,8 +1163,13 @@
             return; // Use the visible switch; no hidden value cycling.
         if (control == 6 || control == 7)
             [self accountAction:control == 7];
-        else
+        else {
+            if (control == 9) {
+                GSClearUploadedUnmatched();
+                GSClearNeedsGoUpload();
+            }
             [self request:@{@"op" : control == 8 ? @"retry_failed" : @"clear_completed"}];
+        }
     } else if (path.section == self.queueSection && path.row < self.jobs.count) {
         NSDictionary *j = self.jobs[path.row];
         NSString *state = j[@"state"];
