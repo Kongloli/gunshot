@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/sha1"
 	"encoding/base64"
+	"errors"
 	"io"
 	"net/http"
 	"os"
@@ -196,5 +197,35 @@ func TestGunshotLivePhotoExistingComponents(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestGunshotResolveFullSizeRenderPair(t *testing.T) {
+	dir := t.TempDir()
+	heic := filepath.Join(dir, "FullSizeRender.heic")
+	mov := filepath.Join(dir, "FullSizeRender.mov")
+	// Simulate ImageIO-rendered FullSizeRender.heic where MakerNote tag 17 uses a
+	// TIFF-header-relative offset rather than a MakerNote-relative offset.
+	shiftedMakerNote := append([]byte("Apple iOS\x00\x00\x01MM\x00\x01\x00\x11\x00\x02\x00\x00\x00\x24\x00\x00\x00\x20"), bytes.Repeat([]byte("X"), 64)...)
+	if err := os.WriteFile(heic, shiftedMakerNote, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(mov, []byte("\x00\x00\x00\x14ftypqt  \x00\x00\x02\x00qt  "), 0600); err != nil {
+		t.Fatal(err)
+	}
+	item, err := GunshotResolveUploadWork(context.Background(), []string{heic, mov})
+	if err != nil || item.Kind != UploadWorkLivePhoto || item.LivePhoto == nil || item.LivePhoto.PhotoPath != heic || item.LivePhoto.VideoPath != mov {
+		t.Fatalf("FullSizeRender pair rejected: item=%+v err=%v", item, err)
+	}
+	itemRev, err := GunshotResolveUploadWork(context.Background(), []string{mov, heic})
+	if err != nil || itemRev.Kind != UploadWorkLivePhoto || itemRev.LivePhoto.PhotoPath != heic || itemRev.LivePhoto.VideoPath != mov {
+		t.Fatalf("reversed FullSizeRender pair rejected: item=%+v err=%v", itemRev, err)
+	}
+	otherStill := filepath.Join(dir, "second.jpg")
+	if err := os.WriteFile(otherStill, []byte("jpeg"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := GunshotResolveUploadWork(context.Background(), []string{heic, otherStill}); !errors.Is(err, ErrGunshotMediaPairingFailed) {
+		t.Fatalf("two stills should fail pairing, got %v", err)
 	}
 }

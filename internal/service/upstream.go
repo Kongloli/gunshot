@@ -9,7 +9,11 @@ import (
 	"strings"
 )
 
-var errRemoteComponentExists = backend.ErrGunshotRemoteComponentExists
+var (
+	errRemoteComponentExists = backend.ErrGunshotRemoteComponentExists
+	errMediaPairingFailed    = backend.ErrGunshotMediaPairingFailed
+	errNotLivePhotoPair      = backend.ErrGunshotNotLivePhotoPair
+)
 
 func Initialize(root string) (*Engine, error) {
 	e, err := Open(root, upload)

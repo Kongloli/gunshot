@@ -95,6 +95,10 @@ func (e *Engine) execute(ctx context.Context, snapshot Job, paths []string) {
 		j.State = "failed"
 		j.Error = "remote_live_photo_component_exists"
 		recordFailure = true
+	case errors.Is(err, errMediaPairingFailed) || errors.Is(err, errNotLivePhotoPair):
+		j.State = "failed"
+		j.Error = "upload_failed_check_account_and_network"
+		recordFailure = true
 	case j.State == "committing":
 		j.State = "failed"
 		j.Error = "commit_outcome_unknown"

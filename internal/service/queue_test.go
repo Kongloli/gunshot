@@ -1,6 +1,7 @@
 package service
 
 import (
+	"app/backend"
 	"context"
 	"encoding/json"
 	"errors"
@@ -316,5 +317,46 @@ func TestOriginalDoesNotReuseLegacyUnverifiedCompletion(t *testing.T) {
 	duplicate := importTest(t, e, "original")
 	if duplicate.State != "cancelled" {
 		t.Fatal("current original completion was not deduplicated")
+	}
+}
+
+func TestMediaPairingFailureIsNotRetried(t *testing.T) {
+	e := newEngine(t, func(context.Context, []string, string, string, func(Progress)) (string, error) {
+		return "", errMediaPairingFailed
+	})
+	j := importTest(t, e, "original")
+	e.online = true
+	e.wifi = true
+	e.Tick()
+	waitIdle(t, e)
+	if j.State != "failed" || j.Error != "upload_failed_check_account_and_network" || j.Attempts != 1 {
+		t.Fatalf("pairing failure should fail immediately without 4x retry: state=%s err=%s attempts=%d", j.State, j.Error, j.Attempts)
+	}
+	if len(e.state.RecentFailures) != 1 || e.state.RecentFailures[0].Detail != "pairing_failed" {
+		t.Fatalf("expected single pairing_failed diagnostic record, got %+v", e.state.RecentFailures)
+	}
+}
+
+func TestFullSizeRenderLivePhotoWorkResolution(t *testing.T) {
+	dir := t.TempDir()
+	heic := filepath.Join(dir, "FullSizeRender.heic")
+	mov := filepath.Join(dir, "FullSizeRender.mov")
+	shiftedMakerNote := append([]byte("Apple iOS\x00\x00\x01MM\x00\x01\x00\x11\x00\x02\x00\x00\x00\x24\x00\x00\x00\x20"), []byte(strings.Repeat("X", 64))...)
+	if err := os.WriteFile(heic, shiftedMakerNote, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(mov, []byte("\x00\x00\x00\x14ftypqt  \x00\x00\x02\x00qt  "), 0600); err != nil {
+		t.Fatal(err)
+	}
+	item, err := backend.GunshotResolveUploadWork(context.Background(), []string{heic, mov})
+	if err != nil || item.Kind != backend.UploadWorkLivePhoto || item.LivePhoto == nil || item.LivePhoto.PhotoPath != heic || item.LivePhoto.VideoPath != mov {
+		t.Fatalf("FullSizeRender pair rejected: item=%+v err=%v", item, err)
+	}
+	emptyMov := filepath.Join(dir, "Empty.mov")
+	if err := os.WriteFile(emptyMov, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := backend.GunshotResolveUploadWork(context.Background(), []string{heic, emptyMov}); !errors.Is(err, backend.ErrGunshotMediaPairingFailed) {
+		t.Fatalf("empty companion video should fail pairing, got %v", err)
 	}
 }
