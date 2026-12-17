@@ -7,9 +7,12 @@ permissions:
   contents: read
 jobs:
   jailed-build:
-    runs-on: macos-15-intel
+    runs-on: macos-15
     env:
       THEOS: ${{ github.workspace }}/.theos-sdk
+      HOMEBREW_NO_AUTO_UPDATE: '1'
+      HOMEBREW_NO_INSTALL_CLEANUP: '1'
+      HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: '1'
     steps:
       - uses: actions/checkout@v4
         with:
@@ -17,12 +20,16 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version: '1.26.0'
-      - name: Run localization, Go and native jailed tests
+      - name: Run localization, Go and native tests
         run: |
           python3 scripts/localization.py --check
           python3 scripts/prepare-core.py
           go test -tags cli ./internal/service/...
-          bash scripts/test-native.sh jailed
+          mkdir -p .build
+          clang -fobjc-arc -DGS_JAILED=1 -framework Foundation -Itests/native-shims Native/GSNativeAccount.m Native/GSNativeRouting.m Native/GSBackupRequests.m tests/backup_requests.m -o .build/backup-requests-test
+          .build/backup-requests-test
+          clang -fobjc-arc -framework Foundation Native/GSUploadDiagnostics.m tests/upload_diagnostics.m -o .build/upload-diagnostics-test
+          .build/upload-diagnostics-test
       - name: Install Theos and tools
         run: bash scripts/setup-theos.sh
       - name: Build jailed dylib
