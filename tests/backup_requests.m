@@ -578,6 +578,9 @@ int main(void) {
 
         GSInstallNativeRouting();
         assert(GSBackupRequestsAvailable() && GSNativeRoutingAvailable());
+        GSSetNativeRoutingCutoff(nil);
+        GSSetNativeRoutingProbeFirst(NO);
+        GSClearUploadedUnmatched();
         GSSetNativeRouting(NO, nil);
         id plain = Request(GMUAssetUploadRequest.class,
                            [[GIPGaiaAccountID alloc] initWithGaiaID:@"fixture-user-A"]);
@@ -733,19 +736,20 @@ int main(void) {
         // retry, ignores pure lookup errors, and respects cutoff + manual bypass.
         GSSetNativeRoutingProbeFirst(YES);
         assert(GSNativeRoutingProbeFirstEnabled());
-        NSUInteger probeBefore = queued;
+        NSUInteger probeBefore = queued, probePayload = nativePayload;
         remoteMatch = YES;
         GMUAssetUploadRequest *probeHit =
             Request(GMUAssetUploadRequest.class, primaryAccount.accountID);
         [probeHit start];
-        assert(queued == probeBefore && nativePayload == 0);
+        assert(queued == probeBefore && nativePayload == probePayload);
         assert([GSBackupRequestsSnapshot()[@"probeCloudMatched"] integerValue] == 1);
 
         remoteMatch = NO;
         GMUAssetUploadRequest *probeMiss =
             Request(GMUAssetUploadRequest.class, primaryAccount.accountID);
         [probeMiss start];
-        assert(queued == probeBefore && nativePayload == 0 && GSNeedsGoUploadCount() == 1);
+        assert(queued == probeBefore && nativePayload == probePayload &&
+               GSNeedsGoUploadCount() == 1);
         remoteMatch = YES;
         GMUAssetUploadRequest *probeRetry =
             Request(GMUAssetUploadRequest.class, primaryAccount.accountID);
@@ -753,13 +757,14 @@ int main(void) {
         finished = successes + failures;
         [probeRetry start];
         Drain(finished + 1);
-        assert(queued == probeBefore + 1 && GSNeedsGoUploadCount() == 0 && nativePayload == 0);
+        assert(queued == probeBefore + 1 && GSNeedsGoUploadCount() == 0 &&
+               nativePayload == probePayload);
 
         backgroundFingerprintError = YES;
         GMUBackgroundAssetUploadRequest *probeNetErr =
             Request(GMUBackgroundAssetUploadRequest.class, primaryAccount.accountID);
         [probeNetErr start];
-        assert(GSNeedsGoUploadCount() == 0 &&
+        assert(GSNeedsGoUploadCount() == 0 && nativePayload == probePayload &&
                [GSBackupRequestsSnapshot()[@"probeError"] integerValue] == 1);
         backgroundFingerprintError = NO;
 
@@ -769,11 +774,25 @@ int main(void) {
             Request(GMUAssetUploadRequest.class, primaryAccount.accountID);
         oldItem.asset.creationDate = [NSDate dateWithTimeIntervalSince1970:1600000000];
         [oldItem start];
-        assert(queued == probeBefore + 1 &&
+        assert(queued == probeBefore + 1 && nativePayload == probePayload &&
                [GSBackupRequestsSnapshot()[@"skippedBeforeCutoff"] integerValue] == 1);
+
+        GMUAssetUploadRequest *manualOld =
+            Request(GMUAssetUploadRequest.class, primaryAccount.accountID);
+        manualOld.asset.creationDate = [NSDate dateWithTimeIntervalSince1970:1600000000];
+        finished = successes + failures;
+        [[PHSBackupActionBehaviorImpl new] backupLocalAssets:@[ manualOld.asset ]];
+        Drain(finished + 1);
+        NSUInteger beforeManualOld = queued;
+        finished = successes + failures;
+        [manualOld start];
+        Drain(finished + 1);
+        assert(queued == beforeManualOld + 1 && nativePayload == probePayload &&
+               [GSBackupRequestsSnapshot()[@"manualBypassed"] integerValue] == 1);
 
         GSSetNativeRoutingCutoff(nil);
         GSSetNativeRoutingProbeFirst(NO);
+        GSClearUploadedUnmatched();
 
         NSLog(@"PASS native manual UI through Go and native completion, automatic request handoff, "
               @"background video and live-upload proxying, original resources, account binding, "
